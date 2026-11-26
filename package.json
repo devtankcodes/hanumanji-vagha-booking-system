@@ -4,18 +4,27 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prepare": "husky",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
+  "lint-staged": {
+    "*.js": ["eslint --fix", "prettier --write"],
+    "*.{html,css,json,webmanifest,md}": ["prettier --write"]
+  },
   "devDependencies": {
+    "@commitlint/cli": "^21.2.4",
+    "@commitlint/config-conventional": "^21.2.4",
     "@eslint/js": "^9.39.0",
     "eslint": "^9.39.0",
     "eslint-config-prettier": "^10.1.0",
     "eslint-plugin-import-x": "^4.16.0",
     "eslint-plugin-simple-import-sort": "^12.1.0",
     "globals": "^16.0.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.6.2",
     "prettier": "^3.6.0"
   }
 }
