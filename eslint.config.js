@@ -194,5 +194,17 @@ export default defineConfig([
   // ---------------------------------------------------------------------------
   // Prettier MUST be last: turns off every rule that conflicts with formatting
   // ---------------------------------------------------------------------------
+  // Service Worker environment
+  {
+    files: ['sw.js'],
+    languageOptions: {
+      ecmaVersion: 'latest',
+      sourceType: 'script',
+      globals: {
+        ...globals.serviceworker,
+      },
+    },
+  },
+
   prettier,
 ]);
