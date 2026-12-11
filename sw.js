@@ -5,7 +5,7 @@
  *
  * IMPORTANT: bump CACHE_VERSION on every deploy that changes the shell.
  */
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2';
 const CACHE_NAME = `vagha-shell-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -73,9 +73,7 @@ self.addEventListener('fetch', (event) => {
 
   // Pages: network-first so a new deploy is always picked up, cache as fallback
   if (request.mode === 'navigate') {
-    event.respondWith(
-      networkFirst(request).catch(() => caches.match('./offline.html')),
-    );
+    event.respondWith(networkFirst(request).catch(() => caches.match('./offline.html')));
     return;
   }
 

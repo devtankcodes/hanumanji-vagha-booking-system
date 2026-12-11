@@ -2,7 +2,7 @@
 
 A lightweight, login-protected booking tracker for **Shree Chamatkarik Hanumanji
 Mandir's** weekly and special Vagha days: waiting list, confirmed list, a visual
-calendar, one-tap WhatsApp confirmations and automatic email reminders. Data
+calendar, one-tap WhatsApp confirmations and automatic lifecycle emails. Data
 lives in a Google Sheet, so the temple admin can manage everything from a
 spreadsheet they already know.
 
@@ -41,8 +41,8 @@ Temple staff sign in, then add devotees to a **waiting list** with a name, phone
 number and optional email. Assigning a Vagha date moves a devotee to the
 **confirmed list**. The app suggests the next available Friday, prevents
 double-booking a date or a phone number, and generates a ready-to-send WhatsApp
-confirmation. A calendar shows every confirmed date at a glance, and a daily
-Google Apps Script job emails devotees a reminder the evening before their seva.
+confirmation. A calendar shows every confirmed date at a glance, and a scheduled
+Google Apps Script worker sends lifecycle emails and archives past bookings.
 
 Only staff whose email is on an allowlist can read or change any data.
 
@@ -72,9 +72,9 @@ Only staff whose email is on an allowlist can read or change any data.
   Anything else gets `Unauthorized.`
 - **Reads and writes:** reads are a `GET` (the response is read cross-origin).
   Writes and deletes are a `no-cors` `POST` with automatic retry.
-- **Reminders:** `google-apps-script/Reminders.gs` runs on a daily time-driven
-  trigger inside the same Apps Script project and does not go through the web
-  app.
+- **Email automation:** `Automation.gs` runs every five minutes; `Emails.gs`
+  tracks and sends six transactional emails. See
+  [EMAIL_SETUP.md](EMAIL_SETUP.md).
 
 ## Features
 
@@ -93,8 +93,10 @@ Only staff whose email is on an allowlist can read or change any data.
 - **Calendar view** (FullCalendar) with confirmed dates and the next available
   Friday highlighted
 - **Delete** with a named confirmation prompt and toast feedback
-- Past confirmed bookings are removed automatically on app load
-- **Daily email reminders** the evening before the seva (Apps Script trigger)
+- Past confirmed bookings are hidden in the UI and permanently archived by the
+  server
+- **Six automated emails**: registration, confirmation, reminder, thank you,
+  rescheduling and cancellation
 - Every add, edit, assign and delete syncs to the Google Sheet
 
 ## Tech Stack
@@ -139,7 +141,10 @@ hanumanji-vagha-booking-system/
 │           └── icons.js        # Inline SVG icon set
 ├── google-apps-script/
 │   ├── Code.gs                 # doGet/doPost + Firebase token verification
-│   └── Reminders.gs            # Daily reminder emails
+│   ├── Reminders.gs            # Legacy compatibility entry points
+│   ├── Emails.gs               # Email queue and retries
+│   ├── EmailTemplates.gs       # Six templates
+│   └── Automation.gs           # Setup, scheduled worker and archive
 ├── backend/                    # Optional Express static server (git-ignored)
 ├── database/schema.sql         # Unused future schema (git-ignored)
 ├── email.html                  # Email template draft (git-ignored)
@@ -210,8 +215,9 @@ The script uses the sheet's active tab.
 
 1. In the sheet, choose **Extensions → Apps Script**. (The script must be
    attached to the sheet because it uses the active spreadsheet.)
-2. Paste in `google-apps-script/Code.gs`. Add `Reminders.gs` as a second file if
-   you want email reminders.
+2. Copy all five `.gs` files in `google-apps-script/` into the same Apps Script
+   project. Follow [EMAIL_SETUP.md](EMAIL_SETUP.md) to initialize the new sheets
+   before deploying.
 3. In `Code.gs`, set `FIREBASE_API_KEY` to your Firebase web API key (the same
    `apiKey` as in `auth.js`; it is not a secret).
 4. **Project Settings → Script properties → Add property:** `ALLOWED_EMAILS` =
@@ -243,18 +249,10 @@ see `{"result":"error","message":"Error: Unauthorized."}`, not any bookings.
 deployments → pencil → Version: New version → Deploy**. The URL stays the same.
 Saving alone does not change the live app.
 
-### 5. Email reminders (optional)
+### 5. Email notifications
 
-1. In `Reminders.gs`, edit `REMINDER_CONFIG` (sender name, reply-to address,
-   venue, Instagram link, send time).
-2. Set the Apps Script **Project Settings → Time zone** to `Asia/Kolkata`.
-3. Run `setupDailyReminderTrigger` once. It installs a daily trigger (about 9:30
-   PM) and is safe to re-run.
-4. Each row's `EMAIL_SENT` cell records who was already emailed, so a retried
-   run never double-sends. Devotees without an email on file are skipped.
-
-> `testSendReminderNow` sends **real emails** to everyone booked for tomorrow.
-> Use it with care.
+Follow [EMAIL_SETUP.md](EMAIL_SETUP.md) for the migration, test mode, six email
+templates, scheduling, retry behavior and production activation.
 
 ## Managing Staff Access
 
@@ -268,13 +266,13 @@ cache of up to 5 minutes) and disable or delete their Firebase user.
 
 ## Customizing
 
-| What                          | Where                                        |
-| ----------------------------- | -------------------------------------------- |
-| Devotees allowed per date     | `MAX_PER_DATE` in `services/service.js`      |
-| WhatsApp message and venue    | Template in `services/whatsapp.js`           |
-| Reminder email text and time  | `REMINDER_CONFIG` and body in `Reminders.gs` |
-| Country codes and phone rules | `PHONE_RULES` in `utils/validators.js`       |
-| Colors and layout             | `frontend/css/`                              |
+| What                          | Where                                              |
+| ----------------------------- | -------------------------------------------------- |
+| Devotees allowed per date     | `MAX_PER_DATE` in `services/service.js`            |
+| WhatsApp message and venue    | Template in `services/whatsapp.js`                 |
+| Email branding and text       | `EMAIL_BRAND` and templates in `EmailTemplates.gs` |
+| Country codes and phone rules | `PHONE_RULES` in `utils/validators.js`             |
+| Colors and layout             | `frontend/css/`                                    |
 
 Country codes are also listed in the `<select>` elements in `index.html` (the
 add form and the edit modal).

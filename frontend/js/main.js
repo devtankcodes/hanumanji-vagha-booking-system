@@ -133,11 +133,15 @@ async function handleDelete(id) {
   const booking = getBookings().find((b) => b.id === id);
   const label = booking ? booking.name : 'this devotee';
 
-  const confirmed = await confirmDialog(`Delete ${label}'s booking?`);
+  const confirmed = await confirmDialog(
+    booking?.status === 'confirmed'
+      ? `Cancel ${label}'s booking? A cancellation email will be queued if an email address is on file.`
+      : `Delete ${label}'s registration?`,
+  );
   if (!confirmed) return;
 
   deleteBooking(id);
-  showToast(`${label}'s booking deleted.`, 'success');
+  showToast(`${label}'s booking removed from this list.`, 'success');
   refresh();
 }
 

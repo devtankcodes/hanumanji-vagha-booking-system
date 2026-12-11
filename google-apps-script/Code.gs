@@ -12,6 +12,8 @@ var COLUMN_HEADERS = {
   status: 'STATUS',
   emailSent: 'EMAIL_SENT',
   createdAt: 'CREATED_AT',
+  revision: 'NOTIFICATION_REVISION',
+  archivedAt: 'ARCHIVED_AT',
 };
 
 // Returns { id: 0, name: 1, ... } (0-based positions) from the header row.
@@ -32,101 +34,79 @@ function getColumnIndexes(headerRow) {
 
 function doPost(e) {
   try {
-    var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
     var data = JSON.parse(e.postData.contents);
-
     verifyUser(data.idToken);
-
-    if (!data.id) {
-      throw new Error('Missing required field: id.');
-    }
-
-    var values = sheet.getDataRange().getValues();
-    var cols = getColumnIndexes(values[0]);
-    var existingRow = findRowById(values, cols, data.id);
-
-    if (data.action === 'delete') {
-      if (existingRow) {
-        sheet.deleteRow(existingRow);
+    if (!data.id || !/^\d{1,20}$/.test(String(data.id))) throw new Error('Invalid booking ID.');
+    return withBookingLock_(function () {
+      var sheet = bookingSheet_();
+      reconcileStaged_(data.id);
+      var archived = getRecord_(archiveSheet_(), data.id);
+      if (archived) {
+        // Never allow a delayed client retry to resurrect an archived booking.
+        var duplicate = getRecord_(sheet,data.id);
+        if (duplicate) sheet.deleteRow(duplicate.index);
+        if (data.action === 'delete') return jsonResponse({result:'success',action:'already archived',id:data.id});
+        throw new Error('Booking already archived. Reload the app.');
       }
-      return jsonResponse({ result: 'success', action: 'deleted', id: data.id });
-    }
+      var record = getRecord_(sheet, data.id);
+      var values = sheet.getDataRange().getValues();
+      var cols = getColumnIndexes(values[0]);
+      var previous = record && record.booking;
+      if (data.action === 'delete') {
+        if (!record) return jsonResponse({result:'success',action:'already absent',id:data.id});
+        if (previous.status === 'confirmed' && previous.date && previous.date < todayIso_()) {
+          // Older cached clients used delete to clean up completed bookings.
+          // Leave them to the 8 AM worker, never send a false cancellation.
+          return jsonResponse({result:'success',action:'completion scheduled',id:data.id});
+        }
+        var cancelRevision = Utilities.getUuid();
+        var cancelled = Object.assign({},previous,{status:'cancelled',revision:cancelRevision});
+        if (previous.status === 'confirmed') queueEvent_(cancelled,'Cancellation','',true);
+        archiveRecord_(record,'cancelled',cancelRevision);
+        finishBookingEvents_(data.id);
+        return jsonResponse({result:'success',action:'cancelled',id:data.id});
+      }
+      if (data.action) throw new Error('Unknown action.');
+      var name = String(data.name || '').trim(), phone = String(data.phone || '').trim();
+      var email = String(data.email || '').trim().toLowerCase();
+      var date = String(data.date || ''), status = String(data.status || '').toLowerCase(), seva = String(data.occasion || '');
+      if (!name || !phone || name.length > 200 || phone.length > 50 || email.length > 254) throw new Error('Invalid name, phone or email.');
+      if (email && !isPlausibleEmail_(email)) throw new Error('Invalid email address.');
+      if (['Friday','Special'].indexOf(seva) === -1 || ['waiting','confirmed'].indexOf(status) === -1) throw new Error('Invalid booking status or Seva type.');
+      if (status === 'waiting' && date || status === 'confirmed' && !validIso_(date)) throw new Error('Invalid booking date.');
+      if (previous && previous.status === 'confirmed' && previous.date < todayIso_()) throw new Error('Past bookings cannot be edited.');
+      if (previous && previous.status === 'confirmed' && (status !== 'confirmed' || seva !== previous.seva)) throw new Error('Confirmed Seva type/status cannot be changed.');
+      if (date && date < todayIso_()) throw new Error('Booking date is in the past.');
+      if (date && seva === 'Friday' && new Date(date+'T00:00:00Z').getUTCDay() !== 5) throw new Error('Friday Seva requires a Friday.');
+      for (var i=1;i<values.length;i++) {
+        var other=values[i];
+        if (!other[cols.id] || String(other[cols.id])===String(data.id)) continue;
+        if (String(other[cols.phone]).replace(/\s/g,'')===phone.replace(/\s/g,'')) throw new Error('Phone already registered.');
+        if (date && String(other[cols.status]).toLowerCase()==='confirmed' && formatCellDate(other[cols.date])===date) throw new Error('Date already booked.');
+      }
+      var row = record ? record.row.slice() : new Array(values[0].length).fill('');
+      var oldDate = previous ? previous.date : '';
+      var eventType = !previous ? (status==='waiting'?'Registration':'Confirmation') : previous.status==='waiting' && status==='confirmed' ? 'Confirmation' : previous.status==='confirmed' && date!==oldDate ? 'Rescheduling' : '';
+      var revision = eventType ? Utilities.getUuid() : previous.revision;
+      row[cols.id]=data.id; row[cols.name]=name; row[cols.phone]=phone; row[cols.email]=email;
+      row[cols.date]=parseIsoDateLocal(date); row[cols.sevaType]=seva; row[cols.status]=capitalize(status);
+      row[cols.createdAt]=record ? row[cols.createdAt] : new Date(); row[cols.revision]=revision;
+      if (!previous || oldDate!==date) row[cols.emailSent]='';
+      if (eventType) queueEvent_(rowBooking_(row,cols),eventType,oldDate,true);
+      var target = record ? record.index : sheet.getLastRow()+1;
+      writeRow_(sheet,target,row);
+      if (date) sheet.getRange(target,cols.date+1).setNumberFormat('dd/mm/yyyy');
+      SpreadsheetApp.flush();
+      finishBookingEvents_(data.id);
+      return jsonResponse({result:'success',id:data.id});
+    });
+  } catch(error) { return jsonResponse({result:'error',message:error.toString()}); }
+}
 
-    if (!data.name || !data.phone) {
-      throw new Error('Missing required fields (name, phone).');
-    }
-
-    // Start from the existing row (so any extra columns you add to the
-    // sheet are left alone) or a blank row for a new devotee, then fill
-    // in each known column by its header position.
-    var width = values[0].length;
-    var row = existingRow ? values[existingRow - 1].slice() : new Array(width).fill('');
-
-    // CREATED AT should only be stamped once, on first insert — not
-    // overwritten every time an existing devotee is updated/reassigned.
-    var createdAt = existingRow ? row[cols.createdAt] : new Date();
-
-    // Remember the old booking date before it's overwritten below, so we
-    // can tell whether this save moved the booking to a different day.
-    var previousDate = existingRow ? formatCellDate(row[cols.date]) : '';
-
-    row[cols.id] = data.id;
-    row[cols.name] = data.name;
-    // Leading apostrophe forces Sheets to store this as literal text
-    // instead of auto-detecting "+91 9876543210" as a number and
-    // silently stripping the "+" (and the space) — this is exactly why
-    // freshly-added devotees were showing up without a "+" while
-    // edited/reassigned ones weren't: appendRow() on a fresh cell
-    // triggers Sheets' auto-number detection, but setValues() on an
-    // already-text cell from a prior write doesn't re-trigger it.
-    row[cols.phone] = data.phone ? "'" + data.phone : '';
-    // EMAIL is optional. Stored trimmed + lowercase; blank clears it.
-    row[cols.email] = data.email ? String(data.email).trim().toLowerCase() : '';
-    // BOOKING DATE is written as a real Date object (not forced text)
-    // built from the incoming "YYYY-MM-DD" string's own year/month/day
-    // components — never `new Date(isoString)`, which parses as UTC and
-    // can silently shift a day off in IST. Writing a real Date (instead
-    // of fighting Sheets' auto-conversion with a leading apostrophe,
-    // like phone above) is what lets the setNumberFormat() call below
-    // guarantee every row displays the same dd/mm/yyyy format, whether
-    // the row was just inserted or is being edited/reassigned.
-    row[cols.date] = parseIsoDateLocal(data.date);
-    row[cols.sevaType] = data.occasion || '';
-    // Stored capitalized ("Waiting" / "Confirmed") purely for a nicer-
-    // looking sheet — the app itself works with lowercase status
-    // internally (see doGet below, which lowercases it again on the
-    // way back in), so this is display-only and doesn't need any
-    // changes elsewhere in the app.
-    row[cols.status] = capitalize(data.status);
-    row[cols.createdAt] = createdAt;
-    // EMAIL_SENT is owned by Reminders.gs. It's cleared only for a brand-
-    // new row or when the booking date changes (an old reminder no longer
-    // applies to the new date); every other edit leaves it untouched.
-    if (!existingRow || previousDate !== (data.date || '')) {
-      row[cols.emailSent] = '';
-    }
-
-    var targetRow;
-    if (existingRow) {
-      sheet.getRange(existingRow, 1, 1, width).setValues([row]);
-      targetRow = existingRow;
-    } else {
-      sheet.appendRow(row);
-      targetRow = sheet.getLastRow();
-    }
-
-    // Setting the number format explicitly on every write is what keeps
-    // the display format identical across appendRow() and setValues() —
-    // see the comment on parseIsoDateLocal below for why that distinction
-    // otherwise causes mismatched formats. (+1: getRange is 1-based.)
-    if (data.date) {
-      sheet.getRange(targetRow, cols.date + 1).setNumberFormat('dd/mm/yyyy');
-    }
-
-    return jsonResponse({ result: 'success', id: data.id });
-  } catch (error) {
-    return jsonResponse({ result: 'error', message: error.toString() });
-  }
+// A committed booking must never be reported as failed just because email fails.
+function finishBookingEvents_(id) {
+  try { reconcileStaged_(id); processEmailQueue_(id); }
+  catch(err) { console.error('Email processing deferred: ' + err); }
 }
 
 function doGet(e) {
@@ -134,15 +114,18 @@ function doGet(e) {
     var params = (e && e.parameter) || {};
     verifyUser(params.idToken);
 
-    var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+    var sheet = bookingSheet_();
     var data = sheet.getDataRange().getValues();
     var cols = getColumnIndexes(data[0]);
     var bookings = [];
+    var archivedRows = archiveSheet_().getDataRange().getValues();
+    var archiveCols = getColumnIndexes(archivedRows[0]);
+    var archivedIds = new Set(archivedRows.slice(1).map(function(r){return String(r[archiveCols.id]);}));
 
     // Row 1 is the header, so data rows start at index 1.
     for (var i = 1; i < data.length; i++) {
       var row = data[i];
-      if (!row[cols.id]) continue; // skip any stray blank row
+      if (!row[cols.id] || archivedIds.has(String(row[cols.id]))) continue;
 
       var createdAt = row[cols.createdAt];
       bookings.push({

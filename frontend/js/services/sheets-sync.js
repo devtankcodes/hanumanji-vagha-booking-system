@@ -6,7 +6,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function postToSheet(payload, { attempt = 1 } = {}) {
+async function sendToSheet(payload, { attempt = 1 } = {}) {
   try {
     const idToken = await getIdToken();
     await fetch(CONFIG.SHEET_API_URL, {
@@ -19,12 +19,21 @@ async function postToSheet(payload, { attempt = 1 } = {}) {
   } catch (err) {
     if (attempt <= CONFIG.SHEET_SYNC_MAX_RETRIES) {
       await sleep(CONFIG.SHEET_SYNC_RETRY_DELAY_MS);
-      return postToSheet(payload, { attempt: attempt + 1 });
+      return sendToSheet(payload, { attempt: attempt + 1 });
     }
     console.error(`Google Sheet sync failed after ${attempt} attempts:`, err);
     showToast("Saved locally, but couldn't reach Google Sheets. Check your connection.", 'error');
     return false;
   }
+}
+
+// Serialize writes within this browser to avoid a rapid edit overtaking an add.
+// An opaque no-cors response still cannot confirm the server accepted a write.
+let writeQueue = Promise.resolve();
+function postToSheet(payload) {
+  const task = writeQueue.then(() => sendToSheet(payload));
+  writeQueue = task.catch(() => false);
+  return task;
 }
 
 // Maps a booking object to the sheet's column layout:

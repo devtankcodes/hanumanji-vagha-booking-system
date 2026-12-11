@@ -87,17 +87,14 @@ export function deleteBooking(id) {
 export function removeCompletedBookings() {
   const today = getTodayLocal();
   const bookings = getBookings();
-  const completed = bookings.filter((b) => b.status === 'confirmed' && b.date < today);
+  const completed = bookings.filter((b) => b.status === 'confirmed' && b.date && b.date < today);
 
   if (completed.length === 0) return;
 
   setBookings(bookings.filter((b) => !completed.includes(b)));
 
-  // The sheet is the source of truth and gets re-fetched on every page
-  // load, so these also need to be deleted there — otherwise a reload
-  // would bring them right back even though they've been filtered out
-  // of this session's local copy.
-  completed.forEach((b) => deleteBookingFromSheet(b.id));
+  // UI-only cleanup. The server archives past bookings and queues thank-you
+  // emails independently, even when this application is closed.
 }
 
 export function assignBooking(id, date) {
