@@ -2,6 +2,28 @@ import { getBookings } from '../config/state.js';
 import { formatDateDisplay, getTodayLocal } from '../services/service.js';
 import { getWhatsAppLink } from '../services/whatsapp.js';
 import { icons } from '../utils/icons.js';
+import { isValidPhone } from '../utils/validators.js';
+
+// Parse only the app's own SVG icons. Booking data is always added as text.
+const iconTemplates = new Map();
+
+function makeIcon(name, className) {
+  if (!iconTemplates.has(name)) {
+    const doc = new DOMParser().parseFromString(icons[name], 'text/html');
+    iconTemplates.set(name, doc.body.firstElementChild);
+  }
+  const span = document.createElement('span');
+  span.className = className;
+  span.append(document.importNode(iconTemplates.get(name), true));
+  return span;
+}
+
+function makeEmptyState(message) {
+  const item = document.createElement('li');
+  item.className = 'empty-state';
+  item.textContent = message;
+  return item;
+}
 
 /**
  * Returns the id of the confirmed booking with the soonest upcoming date,
@@ -20,6 +42,29 @@ function getNextUpcomingId(confirmed) {
   return upcoming.length ? upcoming[0].id : null;
 }
 
+function buildPhoneRow(item) {
+  const row = document.createElement('p');
+  row.className = 'entry-phone';
+
+  const code = item.countryCode || '+91';
+  const number = String(item.phone ?? '').trim();
+  const display = code === '+' ? `+${number}` : `${code} ${number}`;
+  // Ignore visual separators only. Never truncate a stored number to make it dialable.
+  const digits = number.replace(/[\s()-]/g, '');
+  if (!/^\+[1-9]\d{0,2}$/.test(code) || !isValidPhone(digits, code)) {
+    row.textContent = number ? display : 'Phone unavailable';
+    return row;
+  }
+
+  const link = document.createElement('a');
+  link.className = 'phone-link';
+  link.href = `tel:${code}${digits}`;
+  link.setAttribute('aria-label', `Call ${item.name} at ${display}`);
+  link.append(makeIcon('phone', 'meta-icon'), display);
+  row.append(link);
+  return row;
+}
+
 function buildEntry(item, { showDate, actions, highlight }) {
   const entry = document.createElement('div');
   entry.className = `entry${highlight ? ' entry-next' : ''}`;
@@ -32,33 +77,33 @@ function buildEntry(item, { showDate, actions, highlight }) {
 
   const meta = document.createElement('p');
   meta.className = 'entry-meta';
-  meta.innerHTML = showDate
-    ? `<span class="meta-icon">${icons.calendar}</span> ${formatDateDisplay(item.date)} • ${item.dayType}`
-    : `${item.dayType}`;
+  if (showDate) {
+    meta.append(
+      makeIcon('calendar', 'meta-icon'),
+      `${formatDateDisplay(item.date)} • ${item.dayType}`,
+    );
+  } else {
+    meta.textContent = item.dayType;
+  }
 
-  const phone = document.createElement('p');
-  phone.className = 'entry-phone';
-  phone.innerHTML = `<span class="meta-icon">${icons.phone}</span> ${item.countryCode || '+91'} ${item.phone}`;
-
-  info.append(name, meta, phone);
+  info.append(name, meta, buildPhoneRow(item));
 
   const actionsWrap = document.createElement('div');
   actionsWrap.className = 'entry-actions';
-  actions.forEach((btn) => actionsWrap.appendChild(btn));
+  actionsWrap.append(...actions);
 
   entry.append(info, actionsWrap);
   return entry;
 }
 
-function makeButton(label, className, onClick, iconSvg) {
+function makeButton(label, className, onClick, iconName) {
   const btn = document.createElement('button');
   btn.className = className;
   btn.type = 'button';
-  if (iconSvg) {
-    btn.innerHTML = `<span class="btn-icon">${iconSvg}</span><span class="btn-label">${label}</span>`;
-  } else {
-    btn.textContent = label;
-  }
+  const text = document.createElement('span');
+  text.className = 'btn-label';
+  text.textContent = label;
+  btn.append(makeIcon(iconName, 'btn-icon'), text);
   btn.addEventListener('click', onClick);
   return btn;
 }
@@ -87,13 +132,13 @@ export function render({ onAssign, onDelete, onEdit }) {
 
   const nextUpcomingId = getNextUpcomingId(confirmed);
 
-  waitingContainer.innerHTML = '';
-  confirmedContainer.innerHTML = '';
+  waitingContainer.replaceChildren();
+  confirmedContainer.replaceChildren();
   waitingCount.textContent = waiting.length;
   confirmedCount.textContent = confirmed.length;
 
   if (waiting.length === 0) {
-    waitingContainer.innerHTML = `<li class="empty-state">No one is waiting right now.</li>`;
+    waitingContainer.append(makeEmptyState('No one is waiting right now.'));
   }
   waiting.forEach((item) => {
     const li = document.createElement('li');
@@ -102,9 +147,9 @@ export function render({ onAssign, onDelete, onEdit }) {
         showDate: false,
         highlight: false,
         actions: [
-          makeButton('Edit', 'edit-btn', () => onEdit(item.id), icons.edit),
-          makeButton('Assign', 'assign-btn', () => onAssign(item.id), icons.assign),
-          makeButton('Delete', 'delete-btn', () => onDelete(item.id), icons.delete),
+          makeButton('Edit', 'edit-btn', () => onEdit(item.id), 'edit'),
+          makeButton('Assign', 'assign-btn', () => onAssign(item.id), 'assign'),
+          makeButton('Delete', 'delete-btn', () => onDelete(item.id), 'delete'),
         ],
       }),
     );
@@ -112,7 +157,7 @@ export function render({ onAssign, onDelete, onEdit }) {
   });
 
   if (confirmed.length === 0) {
-    confirmedContainer.innerHTML = `<li class="empty-state">No confirmed bookings yet.</li>`;
+    confirmedContainer.append(makeEmptyState('No confirmed bookings yet.'));
   }
   confirmed.forEach((item) => {
     const li = document.createElement('li');
@@ -125,10 +170,10 @@ export function render({ onAssign, onDelete, onEdit }) {
             'WhatsApp',
             'whatsapp-btn',
             () => window.open(getWhatsAppLink(item), '_blank'),
-            icons.whatsapp,
+            'whatsapp',
           ),
-          makeButton('Reassign', 'assign-btn', () => onAssign(item.id), icons.reassign),
-          makeButton('Delete', 'delete-btn', () => onDelete(item.id), icons.delete),
+          makeButton('Reassign', 'assign-btn', () => onAssign(item.id), 'reassign'),
+          makeButton('Delete', 'delete-btn', () => onDelete(item.id), 'delete'),
         ],
       }),
     );

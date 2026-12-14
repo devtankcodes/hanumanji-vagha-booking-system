@@ -44,7 +44,10 @@ export function syncBookingToSheet(booking) {
     name: booking.name,
     // Space after the country code for readability in the sheet, e.g.
     // "+91 9876543210" instead of "+919876543210".
-    phone: `${booking.countryCode || '+91'} ${booking.phone}`,
+    phone:
+      booking.countryCode === '+'
+        ? `+${booking.phone}`
+        : `${booking.countryCode || '+91'} ${booking.phone}`,
     date: booking.date || '',
     occasion: booking.dayType || '',
     status: booking.status || '',
@@ -89,9 +92,12 @@ function splitPhone(combined) {
       return { countryCode: code, phone: str.slice(code.length).replace(/^\s+/, '') };
     }
   }
-  // Unknown/missing prefix: fall back to +91 rather than guessing, and
-  // strip a leading "+" if present so the raw digits are at least usable.
-  return { countryCode: '+91', phone: str.replace(/^\+/, '').trim() };
+  // Keep the "+" on unrecognized international numbers. Only a local
+  // number with no international prefix should inherit India's code.
+  if (str.startsWith('+')) {
+    return { countryCode: '+', phone: str.slice(1).trim() };
+  }
+  return { countryCode: '+91', phone: str };
 }
 
 function normalizeBooking(row) {
