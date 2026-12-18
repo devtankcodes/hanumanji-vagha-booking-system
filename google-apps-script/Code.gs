@@ -14,6 +14,7 @@ var COLUMN_HEADERS = {
   createdAt: 'CREATED_AT',
   revision: 'NOTIFICATION_REVISION',
   archivedAt: 'ARCHIVED_AT',
+  paymentStatus: 'PAYMENT_STATUS',
 };
 
 // Returns { id: 0, name: 1, ... } (0-based positions) from the header row.
@@ -24,12 +25,59 @@ function getColumnIndexes(headerRow) {
   var cols = {};
   Object.keys(COLUMN_HEADERS).forEach(function (key) {
     var index = normalized.indexOf(COLUMN_HEADERS[key]);
-    if (index === -1) {
+    // During an upgrade the worker can still read the pre-payment layout.
+    if (index === -1 && key !== 'paymentStatus') {
       throw new Error('Sheet is missing the "' + COLUMN_HEADERS[key] + '" column header in row 1.');
+    }
+    if (key === 'paymentStatus' && index !== normalized.lastIndexOf(COLUMN_HEADERS[key])) {
+      throw new Error('Duplicate PAYMENT_STATUS header. Keep one payment column per tab.');
     }
     cols[key] = index;
   });
   return cols;
+}
+
+// Blank historical cells have no recorded status. Never infer payment from
+// whether the manager assigned a date.
+function readPaymentStatus_(value) {
+  var status = String(value || '').trim().toLowerCase();
+  return status === 'paid' || status === 'pending' ? status : '';
+}
+
+function validatePaymentStatus_(status) {
+  if (status !== 'pending' && status !== 'paid') {
+    throw new Error('Payment status must be Pending or Paid.');
+  }
+  return status;
+}
+
+// Called under the same lock as assignment and archival. Change only the
+// payment cell, so no stale contact details or email flags get written back.
+function updatePayment_(record, data) {
+  if (!record) throw new Error('Booking not found. Reload the list.');
+  var booking = record.booking;
+  if (['waiting', 'confirmed'].indexOf(booking.status) === -1 ||
+      (booking.status === 'confirmed' && booking.date < todayIso_())) {
+    throw new Error('Payment can only be updated on an active booking.');
+  }
+  var column = record.cols.paymentStatus;
+  if (column < 0) throw new Error('Run setupPaymentTracking first.');
+  var next = validatePaymentStatus_(data.paymentStatus);
+  var current = readPaymentStatus_(record.row[column]);
+  // The sheet is authoritative. This runs after the row was read under
+  // withBookingLock_, so another tab cannot undo a completed payment.
+  // A repeated Paid request is still a safe no-op.
+  if (current === 'paid' && next !== 'paid') {
+    throw new Error('This booking is already Paid. It cannot be changed back to Pending.');
+  }
+  if (next !== current) {
+    if (data.expectedPaymentStatus !== current) {
+      throw new Error('Payment status changed. Reload the list before editing.');
+    }
+    record.sheet.getRange(record.index, column + 1).setValue(capitalize(next));
+    SpreadsheetApp.flush();
+  }
+  return jsonResponse({result: 'success', id: booking.id, paymentStatus: next});
 }
 
 function doPost(e) {
@@ -49,6 +97,11 @@ function doPost(e) {
         throw new Error('Booking already archived. Reload the app.');
       }
       var record = getRecord_(sheet, data.id);
+      if (data.action === 'payment') return updatePayment_(record, data);
+      if (data.action === 'create' && record) {
+        // A repeated registration or an ID collision must not edit a booking.
+        throw new Error('Registration ID already exists. Check the list.');
+      }
       var values = sheet.getDataRange().getValues();
       var cols = getColumnIndexes(values[0]);
       var previous = record && record.booking;
@@ -66,7 +119,7 @@ function doPost(e) {
         finishBookingEvents_(data.id);
         return jsonResponse({result:'success',action:'cancelled',id:data.id});
       }
-      if (data.action) throw new Error('Unknown action.');
+      if (data.action && data.action !== 'create') throw new Error('Unknown action.');
       var name = String(data.name || '').trim(), phone = String(data.phone || '').trim();
       var email = String(data.email || '').trim().toLowerCase();
       var date = String(data.date || ''), status = String(data.status || '').toLowerCase(), seva = String(data.occasion || '');
@@ -85,6 +138,14 @@ function doPost(e) {
         if (date && String(other[cols.status]).toLowerCase()==='confirmed' && formatCellDate(other[cols.date])===date) throw new Error('Date already booked.');
       }
       var row = record ? record.row.slice() : new Array(values[0].length).fill('');
+      // Only registration can set the initial value. All subsequent contact
+      // edits, assignments and retries preserve the current cell verbatim.
+      if (!record && cols.paymentStatus >= 0) {
+        var initial = data.paymentStatus === undefined ? 'pending' : data.paymentStatus;
+        row[cols.paymentStatus] = capitalize(validatePaymentStatus_(initial));
+      } else if (!record && data.paymentStatus !== undefined) {
+        throw new Error('Run setupPaymentTracking first.');
+      }
       var oldDate = previous ? previous.date : '';
       var eventType = !previous ? (status==='waiting'?'Registration':'Confirmation') : previous.status==='waiting' && status==='confirmed' ? 'Confirmation' : previous.status==='confirmed' && date!==oldDate ? 'Rescheduling' : '';
       var revision = eventType ? Utilities.getUuid() : previous.revision;
@@ -126,6 +187,7 @@ function doGet(e) {
     for (var i = 1; i < data.length; i++) {
       var row = data[i];
       if (!row[cols.id] || archivedIds.has(String(row[cols.id]))) continue;
+      if (params.bookingId && String(row[cols.id]) !== String(params.bookingId)) continue;
 
       var createdAt = row[cols.createdAt];
       bookings.push({
@@ -139,11 +201,22 @@ function doGet(e) {
         // own logic checks lowercase ("waiting"/"confirmed"), so it's
         // normalized back here.
         status: (row[cols.status] || '').toString().toLowerCase(),
+        paymentStatus: readPaymentStatus_(row[cols.paymentStatus]),
         createdAt: createdAt instanceof Date ? createdAt.toISOString() : createdAt,
       });
     }
 
-    return jsonResponse({ result: 'success', bookings: bookings });
+    var paymentHeaders = {
+      bookings: cols.paymentStatus >= 0,
+      archive: archiveCols.paymentStatus >= 0,
+    };
+    return jsonResponse({
+      result: 'success',
+      paymentTracking: paymentHeaders.bookings && paymentHeaders.archive,
+      paidIsFinal: true,
+      paymentHeaders: paymentHeaders,
+      bookings: bookings,
+    });
   } catch (error) {
     return jsonResponse({ result: 'error', message: error.toString() });
   }

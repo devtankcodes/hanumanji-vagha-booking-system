@@ -7,6 +7,16 @@ import { fetchBookingsFromSheet } from '../services/sheets-sync.js';
 // there's nothing here to go stale or get wiped by clearing site data.
 let bookings = [];
 let hasLoaded = false;
+let paymentTracking = false;
+let paymentNotice = '';
+
+export function getPaymentNotice() {
+  return paymentNotice;
+}
+
+export function hasPaymentTracking() {
+  return paymentTracking;
+}
 
 export function getBookings() {
   return bookings;
@@ -21,7 +31,9 @@ export function setBookings(newBookings) {
 // instead of silently rendering an empty list.
 export async function loadBookingsFromSheet() {
   const fetched = await fetchBookingsFromSheet();
-  bookings = fetched;
+  bookings = fetched.bookings;
+  paymentTracking = fetched.paymentTracking;
+  paymentNotice = fetched.paymentNotice || '';
   hasLoaded = true;
   return bookings;
 }

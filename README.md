@@ -14,6 +14,10 @@ spreadsheet they already know.
 
 ---
 
+**Upgrading an existing booking system?** Follow
+[Payment setup](PAYMENT_SETUP.md) to add the payment column and deploy the new
+controls.
+
 ## Table of Contents
 
 - [Overview](#overview)
@@ -71,13 +75,19 @@ Only staff whose email is on an allowlist can read or change any data.
   then checks the user's email against `ALLOWED_EMAILS` (a Script Property).
   Anything else gets `Unauthorized.`
 - **Reads and writes:** reads are a `GET` (the response is read cross-origin).
-  Writes and deletes are a `no-cors` `POST` with automatic retry.
-- **Email automation:** `Automation.gs` runs every five minutes; `Emails.gs`
+  Writes use a `no-cors` `POST`. The app reads the booking back before
+  confirming each save. For removals, it checks that the booking has left the
+  active list.
+- **Email automation:** `Automations.gs` runs every five minutes; `Emails.gs`
   tracks and sends six transactional emails. See
   [EMAIL_SETUP.md](EMAIL_SETUP.md).
 
 ## Features
 
+- **Payment status** on both active lists. New bookings default to Pending. Mark
+  a booking Paid at registration or later. Date confirmation works either way.
+  Blank historical records display as Pending until checked. Paid is final for a
+  booking. Its badge is read-only and Apps Script rejects a reversal.
 - **Staff login** with Firebase Authentication, plus a logout button
 - **Add a devotee** to the waiting list with name, phone (selectable country
   code, default `+91`) and an optional email
@@ -120,7 +130,7 @@ hanumanji-vagha-booking-system/
 ├── frontend/
 │   ├── assets/logo.png
 │   ├── css/                    # base, layout, forms, buttons, entries,
-│   │                           # calendar, overlays, responsive (main.css
+│   │                           # calendar, payments, overlays, responsive (main.css
 │   │                           # imports them all)
 │   └── js/
 │       ├── main.js             # Form wiring and startup sequence
@@ -135,7 +145,7 @@ hanumanji-vagha-booking-system/
 │       │   ├── sheets-sync.js  # Talks to the Apps Script Web App
 │       │   └── whatsapp.js     # Builds the WhatsApp confirmation link
 │       ├── ui/                 # ui.js (lists), calendar.js, modal.js (assign
-│       │                       # date), edit-modal.js, notifications.js
+│       │                       # date), edit-modal.js, payment-dialog.js, notifications.js
 │       └── utils/
 │           ├── validators.js   # Name, phone and email rules and cleaning
 │           └── icons.js        # Inline SVG icon set
@@ -144,7 +154,7 @@ hanumanji-vagha-booking-system/
 │   ├── Reminders.gs            # Legacy compatibility entry points
 │   ├── Emails.gs               # Email queue and retries
 │   ├── EmailTemplates.gs       # Six templates
-│   └── Automation.gs           # Setup, scheduled worker and archive
+│   └── Automations.gs           # Setup, scheduled worker and archive
 ├── backend/                    # Optional Express static server (git-ignored)
 ├── database/schema.sql         # Unused future schema (git-ignored)
 ├── email.html                  # Email template draft (git-ignored)
@@ -192,7 +202,9 @@ their order does not matter and extra columns are left alone:
 ID | DEVOTEE_NAME | PHONE | EMAIL | BOOKING_DATE | SEVA_TYPE | STATUS | EMAIL_SENT | CREATED_AT
 ```
 
-The script uses the sheet's active tab.
+The first setup uses the active tab and saves its name. It adds the notification
+and archive headers and `PAYMENT_STATUS` automatically. Use
+[Payment setup](PAYMENT_SETUP.md) for an existing installation.
 
 ### 2. Firebase
 
@@ -303,7 +315,7 @@ add form and the edit modal).
 
 Use relative paths for any new files (for example `frontend/js/...`, not
 `/frontend/js/...`), because a project site is served from
-`/hanummanji-vagha-booking-system/`. Hard-refresh (`Ctrl+Shift+R`) after pushing
+`/hanumanji-vagha-booking-system/`. Hard-refresh (`Ctrl+Shift+R`) after pushing
 if you still see old files.
 
 ## Security Model
@@ -323,23 +335,22 @@ if you still see old files.
 
 ## Troubleshooting
 
-| Symptom                                                    | Likely cause and fix                                                                                                                                                                                                 |
-| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Login form reloads and the URL shows `?email=…&password=…` | The page script failed to load, so the form submitted normally. Check the Console for the real error and that the import path in `login.html` is `./frontend/js/auth.js`. Change that account's password afterwards. |
-| `Component auth has not been registered yet`               | `firebase-app.js` and `firebase-auth.js` imports in `auth.js` use different versions. Make them identical.                                                                                                           |
-| `auth/invalid-credential`                                  | Wrong email or password, or the user does not exist in Firebase.                                                                                                                                                     |
-| `Failed to load bookings… Unauthorized.`                   | Token rejected. Check that the email is in `ALLOWED_EMAILS`, that you ran `authorizeExternalRequests`, and that the **deployed** version has your latest code (new version, or a new deployment and URL).            |
-| `Server misconfigured: ALLOWED_EMAILS is not set`          | Add the `ALLOWED_EMAILS` Script Property.                                                                                                                                                                            |
-| CORS error loading bookings                                | The deployment's access must be **Anyone**, not "Anyone with a Google account".                                                                                                                                      |
-| Page blank, then redirects to login                        | Not signed in, or the domain is missing from Firebase Authorized domains.                                                                                                                                            |
-| Calendar renders with the wrong size                       | Do not hide the page with `display: none`; the app uses `visibility` for this reason.                                                                                                                                |
+| Symptom                                           | Likely cause and fix                                                                                                                                                                                      |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sign-in remains disabled                          | Check your connection and reload. The form stays disabled until Firebase loads. If an older version put a password in the address bar, change that password.                                              |
+| `Component auth has not been registered yet`      | `firebase-app.js` and `firebase-auth.js` imports in `auth.js` use different versions. Make them identical.                                                                                                |
+| `auth/invalid-credential`                         | Wrong email or password, or the user does not exist in Firebase.                                                                                                                                          |
+| `Failed to load bookings… Unauthorized.`          | Token rejected. Check that the email is in `ALLOWED_EMAILS`, that you ran `authorizeExternalRequests`, and that the **deployed** version has your latest code (new version, or a new deployment and URL). |
+| `Server misconfigured: ALLOWED_EMAILS is not set` | Add the `ALLOWED_EMAILS` Script Property.                                                                                                                                                                 |
+| CORS error loading bookings                       | The deployment's access must be **Anyone**, not "Anyone with a Google account".                                                                                                                           |
+| Page blank, then redirects to login               | Not signed in, or the domain is missing from Firebase Authorized domains.                                                                                                                                 |
+| Calendar renders with the wrong size              | Do not hide the page with `display: none`; the app uses `visibility` for this reason.                                                                                                                     |
 
 ## Known Limitations
 
-- **Silent write failures.** Writes use a `no-cors` `POST`, so the browser
-  cannot read the server's response. A rejected write (for example after being
-  removed from the allowlist) will not show an error. Reloading shows the true
-  state from the Sheet.
+- **Write verification.** If a follow-up read fails, the original change may
+  already have reached Sheets. Reload and check before retrying. The list is a
+  snapshot. Refresh to see changes by other staff.
 - **Token in the read URL.** The `GET` request carries the ID token as a query
   parameter. Tokens are short-lived (about an hour), but avoid sharing HAR files
   or screenshots of the Network tab.
@@ -358,7 +369,7 @@ if you still see old files.
 - Real database persistence as an alternative to Google Sheets, with a small
   server that verifies Firebase tokens
 - Surface write errors by switching writes away from `no-cors`
-- Automated tests and CI
+- Continuous integration for the offline tests
 
 ## License
 

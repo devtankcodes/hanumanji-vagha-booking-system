@@ -1,9 +1,20 @@
-import { getBookings, loadBookingsFromSheet } from './config/state.js';
-import { addBooking, deleteBooking, removeCompletedBookings } from './services/service.js';
+import {
+  getBookings,
+  getPaymentNotice,
+  hasPaymentTracking,
+  loadBookingsFromSheet,
+} from './config/state.js';
+import {
+  addBooking,
+  deleteBooking,
+  isPhoneAlreadyRegistered,
+  removeCompletedBookings,
+} from './services/service.js';
 import { initCalendar, refreshCalendar } from './ui/calendar.js';
 import { initEditModal, openEditModal } from './ui/edit-modal.js';
 import { initModal, openModal } from './ui/modal.js';
 import { confirmDialog, showToast } from './ui/notifications.js';
+import { initPaymentDialog, openPaymentDialog } from './ui/payment-dialog.js';
 import { render } from './ui/ui.js';
 import {
   capitalizeWords,
@@ -23,7 +34,12 @@ import {
   suggestEmailFix,
 } from './utils/validators.js';
 
+const pendingRemovals = new Set();
 const form = document.getElementById('bookingForm');
+const addBtn = document.getElementById('addBtn');
+const addError = document.getElementById('addError');
+const paymentField = document.getElementById('addPayment');
+const paidNote = document.getElementById('addPaidNote');
 const nameInput = document.getElementById('name');
 const phoneInput = document.getElementById('phone');
 const countryCodeInput = document.getElementById('countryCode');
@@ -33,8 +49,18 @@ const nameError = document.getElementById('nameError');
 const phoneError = document.getElementById('phoneError');
 const emailError = document.getElementById('emailError');
 
+function refreshLists() {
+  render({
+    onAssign: handleAssign,
+    onDelete: handleDelete,
+    onEdit: handleEdit,
+    onPayment: openPaymentDialog,
+    pendingRemovals,
+  });
+}
+
 function refresh() {
-  render({ onAssign: handleAssign, onDelete: handleDelete, onEdit: handleEdit });
+  refreshLists();
   refreshCalendar();
 }
 
@@ -54,15 +80,20 @@ function clearFieldErrors() {
   setFieldError(emailInput, emailError, '');
 }
 
-function handleSubmit(e) {
+async function handleSubmit(e) {
   e.preventDefault();
+  if (addBtn.disabled) {
+    return;
+  }
+  addError.hidden = true;
   clearFieldErrors();
 
   const name = nameInput.value.trim();
-  const phone = cleanPhoneInput(phoneInput.value);
   const countryCode = countryCodeInput.value;
+  const phone = cleanPhoneInput(phoneInput.value, countryCode);
   const email = emailInput.value.trim();
   const dayType = dayTypeInput.value;
+  const paymentStatus = form.elements.paymentStatus.value;
 
   let hasError = false;
 
@@ -86,6 +117,9 @@ function handleSubmit(e) {
   } else if (!isValidPhone(phone, countryCode)) {
     setFieldError(phoneInput, phoneError, getPhoneErrorMessage(countryCode));
     hasError = true;
+  } else if (isPhoneAlreadyRegistered(phone, countryCode)) {
+    setFieldError(phoneInput, phoneError, 'This phone number is already registered.');
+    hasError = true;
   }
 
   const emailMessage = getEmailError(email);
@@ -107,17 +141,42 @@ function handleSubmit(e) {
 
   if (hasError) return;
 
+  setSaving(true);
   try {
-    addBooking({ name, phone, countryCode, email, dayType });
+    await addBooking({ name, phone, countryCode, email, dayType, paymentStatus });
     showToast(`${name} added to the waiting list.`, 'success');
-    form.reset();
-    typoWarnedFor = '';
-    countryCodeInput.value = '+91';
-    updatePhoneMaxLength();
-    clearFieldErrors();
+    resetRegistrationForm();
     refresh();
   } catch (err) {
-    setFieldError(phoneInput, phoneError, err.message);
+    addError.textContent = err.message;
+    addError.hidden = false;
+  } finally {
+    setSaving(false);
+  }
+}
+
+function resetRegistrationForm() {
+  form.reset();
+  typoWarnedFor = '';
+  updatePhoneMaxLength();
+  clearFieldErrors();
+}
+
+function updateAddPaymentNotice() {
+  const paid = hasPaymentTracking() && form.elements.paymentStatus.value === 'paid';
+  paidNote.hidden = !paid;
+  addBtn.textContent = paid ? 'Add and mark as Paid' : 'Add Devotee';
+}
+
+function setSaving(saving) {
+  for (const control of form.elements) {
+    control.disabled = saving;
+  }
+  paymentField.disabled = !hasPaymentTracking() || saving;
+  if (saving) {
+    addBtn.textContent = 'Saving…';
+  } else {
+    updateAddPaymentNotice();
   }
 }
 
@@ -130,19 +189,34 @@ function handleEdit(id) {
 }
 
 async function handleDelete(id) {
+  if (pendingRemovals.has(id)) return;
   const booking = getBookings().find((b) => b.id === id);
   const label = booking ? booking.name : 'this devotee';
 
-  const confirmed = await confirmDialog(
+  const question =
     booking?.status === 'confirmed'
       ? `Cancel ${label}'s booking? A cancellation email will be queued if an email address is on file.`
-      : `Delete ${label}'s registration?`,
-  );
+      : `Delete ${label}'s registration?`;
+  const notice =
+    booking?.paymentStatus === 'paid'
+      ? ' This booking is marked Paid. Archiving it will not issue a refund.'
+      : '';
+  const confirmed = await confirmDialog(question + notice);
   if (!confirmed) return;
 
-  deleteBooking(id);
+  pendingRemovals.add(id);
+  refreshLists();
+  try {
+    await deleteBooking(id);
+  } catch (err) {
+    showToast(err.message, 'error');
+    return;
+  } finally {
+    pendingRemovals.delete(id);
+    refreshLists();
+  }
   showToast(`${label}'s booking removed from this list.`, 'success');
-  refresh();
+  refreshCalendar();
 }
 
 function updatePhoneMaxLength() {
@@ -193,9 +267,11 @@ nameInput.addEventListener('input', () => {
 });
 
 form.addEventListener('submit', handleSubmit);
+paymentField.addEventListener('change', updateAddPaymentNotice);
 
 initModal({ onSuccess: refresh });
 initEditModal({ onSuccess: refresh });
+initPaymentDialog({ onSuccess: refreshLists });
 initCalendar();
 
 // The Google Sheet is the source of truth, so the app has to fetch it
@@ -204,22 +280,25 @@ initCalendar();
 // still unknown (avoids a confusing duplicate-looking entry once the
 // real data arrives).
 async function init() {
-  const addBtn = document.getElementById('addBtn');
-  addBtn.disabled = true;
-  addBtn.textContent = 'Loading…';
+  const notice = document.getElementById('setupNotice');
 
   try {
     await loadBookingsFromSheet();
   } catch (err) {
     console.error('Failed to load bookings from Google Sheets:', err);
-    showToast(
-      "Couldn't load the devotee list from Google Sheets. Check your connection and reload.",
-      'error',
-    );
+    notice.textContent =
+      'Could not load the list from Google Sheets. Check your connection and reload.';
+    notice.hidden = false;
+    addBtn.textContent = 'Reload to try again';
+    return;
   }
 
-  addBtn.disabled = false;
-  addBtn.textContent = 'Add Devotee';
+  paymentField.hidden = !hasPaymentTracking();
+  if (getPaymentNotice() || !hasPaymentTracking()) {
+    notice.textContent = getPaymentNotice() || 'Check the payment setup and reload the website.';
+    notice.hidden = false;
+  }
+  setSaving(false);
 
   removeCompletedBookings();
   refresh();

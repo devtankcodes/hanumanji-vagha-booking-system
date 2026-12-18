@@ -8,6 +8,7 @@ import {
 } from '../services/service.js';
 import { showToast } from './notifications.js';
 
+let saving = false;
 let selectedId = null;
 let selectedDayType = null;
 let isReassignFlow = false;
@@ -50,6 +51,7 @@ function validateDateChoice() {
 }
 
 export function openModal(id) {
+  if (saving) return;
   selectedId = id;
 
   const booking = getBookings().find((b) => b.id === id);
@@ -68,26 +70,40 @@ export function openModal(id) {
     ? 'Save New Date'
     : 'Confirm Booking';
 
-  suggestionEl().textContent = isReassign
-    ? 'Choose a new date for this booking.'
-    : suggestion
-      ? `Suggested next available Friday: ${formatDateDisplay(suggestion)}`
-      : selectedDayType === 'Friday'
-        ? 'No suggestion available — please choose a Friday manually.'
-        : 'Choose the confirmed date for this special-day booking.';
+  if (isReassign) {
+    suggestionEl().textContent = 'Choose a new date for this booking.';
+  } else if (suggestion) {
+    suggestionEl().textContent = `Suggested next available Friday: ${suggestion}`;
+  } else if (selectedDayType === 'Friday') {
+    suggestionEl().textContent = 'No suggestion available — please choose a Friday manually.';
+  } else {
+    suggestionEl().textContent = 'Choose the confirmed date for this special-day booking.';
+  }
 
   modal().classList.remove('hidden');
   dateInput().focus();
 }
 
 function closeModal() {
+  if (saving) return;
   modal().classList.add('hidden');
   selectedId = null;
   selectedDayType = null;
   isReassignFlow = false;
 }
 
-function handleConfirm() {
+function setSaving(busy) {
+  saving = busy;
+  const button = document.getElementById('confirmDateBtn');
+  button.disabled = busy;
+  document.getElementById('cancelDateBtn').disabled = busy;
+  dateInput().disabled = busy;
+  button.textContent = isReassignFlow ? 'Save New Date' : 'Confirm Booking';
+  if (busy) button.textContent = 'Saving…';
+}
+
+async function handleConfirm() {
+  if (saving) return;
   const date = dateInput().value;
 
   if (!date) {
@@ -111,17 +127,22 @@ function handleConfirm() {
   const name = booking ? booking.name : 'Devotee';
   const wasReassign = isReassignFlow;
 
+  dateErrorEl().textContent = '';
+  setSaving(true);
   try {
-    assignBooking(selectedId, date);
-    showToast(
-      wasReassign
-        ? `${name}'s booking moved to ${formatDateDisplay(date)}.`
-        : `${name} confirmed for ${formatDateDisplay(date)}!`,
-      'success',
-    );
-    closeModal();
-    onAssigned();
+    await assignBooking(selectedId, date);
   } catch (err) {
-    showToast(err.message, 'error');
+    dateErrorEl().textContent = err.message;
+    return;
+  } finally {
+    setSaving(false);
   }
+  showToast(
+    wasReassign
+      ? `${name}'s booking moved to ${formatDateDisplay(date)}.`
+      : `${name} confirmed for ${formatDateDisplay(date)}!`,
+    'success',
+  );
+  closeModal();
+  onAssigned();
 }

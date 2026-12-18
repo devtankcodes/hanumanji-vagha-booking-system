@@ -1,6 +1,6 @@
-import { getBookings, setBookings } from '../config/state.js';
+import { getBookings, hasPaymentTracking, setBookings } from '../config/state.js';
 import { capitalizeWords, normalizeEmail } from '../utils/validators.js';
-import { deleteBookingFromSheet, syncBookingToSheet } from './sheets-sync.js';
+import { deleteBookingFromSheet, syncBookingToSheet, syncPaymentToSheet } from './sheets-sync.js';
 
 // Max devotees allowed on a single vagha date. Adjust to match real capacity.
 export const MAX_PER_DATE = 1;
@@ -22,12 +22,33 @@ export function isDateFull(date, excludeId = null) {
   return count >= MAX_PER_DATE;
 }
 
-export function addBooking({ name, phone, countryCode = '+91', email = '', dayType }) {
+const DEFAULT_PAYMENT_STATUS = 'pending';
+
+// Keep the saved value untouched. Older sheets can supply a blank value,
+// which the server still needs when checking for concurrent payment edits.
+export function getDisplayPaymentStatus(booking) {
+  return booking.paymentStatus === 'paid' ? 'paid' : DEFAULT_PAYMENT_STATUS;
+}
+
+function validatePaymentStatus(status) {
+  if (status !== 'pending' && status !== 'paid') {
+    throw new Error('Select Pending or Paid.');
+  }
+}
+
+export async function addBooking({
+  name,
+  phone,
+  countryCode = '+91',
+  email = '',
+  dayType,
+  paymentStatus = DEFAULT_PAYMENT_STATUS,
+}) {
   if (isPhoneAlreadyRegistered(phone, countryCode)) {
     throw new Error('This phone number is already registered.');
   }
 
-  const bookings = getBookings();
+  validatePaymentStatus(paymentStatus);
   const newBooking = {
     id: Date.now(),
     name: capitalizeWords(name.trim()),
@@ -36,52 +57,64 @@ export function addBooking({ name, phone, countryCode = '+91', email = '', dayTy
     email: normalizeEmail(email),
     dayType,
     status: 'waiting',
+    paymentStatus: hasPaymentTracking() ? paymentStatus : '',
     date: null,
     createdAt: Date.now(),
   };
 
-  setBookings([...bookings, newBooking]);
-  syncBookingToSheet(newBooking);
-  return newBooking;
+  const saved = await syncBookingToSheet(newBooking, { create: true });
+  setBookings([...getBookings(), saved]);
+  return saved;
 }
 
-export function updateBooking(id, { name, phone, countryCode, email, dayType }) {
-  const bookings = getBookings();
-  const target = bookings.find((b) => b.id === id);
-  const effectiveCountryCode = countryCode || (target ? target.countryCode : '+91') || '+91';
+export async function updatePaymentStatus(id, paymentStatus) {
+  validatePaymentStatus(paymentStatus);
+  const booking = getBookings().find((b) => b.id === id);
+  if (!booking || !hasPaymentTracking()) {
+    throw new Error('Payment tracking is unavailable. Reload the list.');
+  }
+  if (booking.paymentStatus === paymentStatus) {
+    return;
+  }
+  if (booking.paymentStatus === 'paid') {
+    throw new Error('This booking is already Paid. It cannot be changed back to Pending.');
+  }
+  const saved = await syncPaymentToSheet(booking, paymentStatus);
+  setBookings(
+    getBookings().map((b) => (b.id === id ? { ...b, paymentStatus: saved.paymentStatus } : b)),
+  );
+}
 
+// Apply the verified server record to the latest list. Other bookings may
+// have changed while the network request was in flight.
+async function saveChanges(booking) {
+  const saved = await syncBookingToSheet(booking);
+  setBookings(getBookings().map((b) => (b.id === booking.id ? saved : b)));
+}
+
+export async function updateBooking(id, { name, phone, countryCode, email, dayType }) {
+  const target = getBookings().find((b) => b.id === id);
+  if (!target) throw new Error('Booking not found. Reload the list.');
+  const effectiveCountryCode = countryCode || target.countryCode || '+91';
   if (isPhoneAlreadyRegistered(phone, effectiveCountryCode, id)) {
     throw new Error('This phone number is already registered.');
   }
-
-  if (target && target.status === 'confirmed' && dayType && dayType !== target.dayType) {
+  if (target.status === 'confirmed' && dayType && dayType !== target.dayType) {
     throw new Error("Day type can't be changed after a booking is confirmed.");
   }
-
-  const updated = bookings.map((b) =>
-    b.id === id
-      ? {
-          ...b,
-          name: name.trim(),
-          phone: phone.trim(),
-          ...(countryCode ? { countryCode } : {}),
-          ...(email !== undefined ? { email: normalizeEmail(email) } : {}),
-          ...(b.status === 'waiting' && dayType ? { dayType } : {}),
-        }
-      : b,
-  );
-  setBookings(updated);
-
-  const editedBooking = updated.find((b) => b.id === id);
-  if (editedBooking) {
-    syncBookingToSheet(editedBooking);
-  }
+  await saveChanges({
+    ...target,
+    name: name.trim(),
+    phone: phone.trim(),
+    countryCode: effectiveCountryCode,
+    ...(email !== undefined ? { email: normalizeEmail(email) } : {}),
+    ...(target.status === 'waiting' && dayType ? { dayType } : {}),
+  });
 }
 
-export function deleteBooking(id) {
-  const bookings = getBookings();
-  setBookings(bookings.filter((b) => b.id !== id));
-  deleteBookingFromSheet(id);
+export async function deleteBooking(id) {
+  await deleteBookingFromSheet(id);
+  setBookings(getBookings().filter((b) => b.id !== id));
 }
 
 export function removeCompletedBookings() {
@@ -97,19 +130,14 @@ export function removeCompletedBookings() {
   // emails independently, even when this application is closed.
 }
 
-export function assignBooking(id, date) {
+export async function assignBooking(id, date) {
   if (isDateFull(date, id)) {
     throw new Error('That date is already fully booked. Please pick another.');
   }
 
-  const bookings = getBookings();
-  const updated = bookings.map((b) => (b.id === id ? { ...b, date, status: 'confirmed' } : b));
-  setBookings(updated);
-
-  const confirmedBooking = updated.find((b) => b.id === id);
-  if (confirmedBooking) {
-    syncBookingToSheet(confirmedBooking);
-  }
+  const target = getBookings().find((b) => b.id === id);
+  if (!target) throw new Error('Booking not found. Reload the list.');
+  await saveChanges({ ...target, date, status: 'confirmed' });
 }
 
 export function getNextAvailableFriday() {

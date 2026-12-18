@@ -5,7 +5,7 @@
  *
  * IMPORTANT: bump CACHE_VERSION on every deploy that changes the shell.
  */
-const CACHE_VERSION = 'v4';
+const CACHE_VERSION = 'v9';
 const CACHE_NAME = `vagha-shell-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -21,6 +21,7 @@ const SHELL = [
   './frontend/css/forms.css',
   './frontend/css/buttons.css',
   './frontend/css/entries.css',
+  './frontend/css/payments.css',
   './frontend/css/calendar.css',
   './frontend/css/overlays.css',
   './frontend/css/responsive.css',

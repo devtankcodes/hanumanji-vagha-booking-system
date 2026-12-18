@@ -1,5 +1,5 @@
-import { getBookings } from '../config/state.js';
-import { formatDateDisplay, getTodayLocal } from '../services/service.js';
+import { getBookings, hasPaymentTracking } from '../config/state.js';
+import { formatDateDisplay, getDisplayPaymentStatus, getTodayLocal } from '../services/service.js';
 import { getWhatsAppLink } from '../services/whatsapp.js';
 import { icons } from '../utils/icons.js';
 import { isValidPhone } from '../utils/validators.js';
@@ -65,7 +65,36 @@ function buildPhoneRow(item) {
   return row;
 }
 
-function buildEntry(item, { showDate, actions, highlight }) {
+function buildPaymentControl(item, onPayment) {
+  const status = getDisplayPaymentStatus(item);
+  const paid = status === 'paid';
+  const control = document.createElement(paid ? 'span' : 'button');
+  control.id = `payment-${item.id}`;
+  control.className = 'payment-button';
+  control.dataset.status = status;
+  const caption = document.createElement('span');
+  caption.textContent = 'Payment';
+  const value = document.createElement('span');
+  value.className = 'payment-badge';
+  if (paid) {
+    // Restore focus after the dialog closes without creating a new tab stop.
+    control.tabIndex = -1;
+    control.setAttribute('role', 'group');
+    control.setAttribute('aria-label', `Payment for ${item.name}, Paid and locked`);
+    control.title = 'Payment locked. Paid cannot be changed back to Pending.';
+    value.append(makeIcon('checkCircle', 'btn-icon'), 'Paid', makeIcon('lock', 'btn-icon'));
+  } else {
+    control.type = 'button';
+    control.setAttribute('aria-haspopup', 'dialog');
+    control.setAttribute('aria-label', `Payment for ${item.name}, Pending. Change payment status`);
+    value.append(makeIcon('clock', 'btn-icon'), 'Pending', makeIcon('chevronDown', 'btn-icon'));
+    control.addEventListener('click', () => onPayment(item.id));
+  }
+  control.append(caption, value);
+  return control;
+}
+
+function buildEntry(item, { showDate, actions, highlight, onPayment, removing }) {
   const entry = document.createElement('div');
   entry.className = `entry${highlight ? ' entry-next' : ''}`;
 
@@ -92,7 +121,19 @@ function buildEntry(item, { showDate, actions, highlight }) {
   actionsWrap.className = 'entry-actions';
   actionsWrap.append(...actions);
 
-  entry.append(info, actionsWrap);
+  entry.append(info);
+  if (removing) {
+    const message = document.createElement('span');
+    message.setAttribute('role', 'status');
+    message.textContent = 'Removing…';
+    entry.append(message);
+    return entry;
+  }
+  if (hasPaymentTracking()) {
+    entry.classList.add('has-payment');
+    entry.append(buildPaymentControl(item, onPayment));
+  }
+  entry.append(actionsWrap);
   return entry;
 }
 
@@ -117,8 +158,10 @@ function makeButton(label, className, onClick, iconName) {
  * @param {(id: number) => void} handlers.onAssign - Opens the assign/reassign modal.
  * @param {(id: number) => void} handlers.onDelete - Deletes a booking (with confirmation).
  * @param {(id: number) => void} handlers.onEdit - Opens the edit modal.
+ * @param {Set<number>} handlers.pendingRemovals - Bookings awaiting removal.
+ * @param {(id: number) => void} handlers.onPayment - Opens the payment dialog.
  */
-export function render({ onAssign, onDelete, onEdit }) {
+export function render({ onAssign, onDelete, onEdit, onPayment, pendingRemovals = new Set() }) {
   const waitingContainer = document.getElementById('waitingList');
   const confirmedContainer = document.getElementById('confirmedList');
   const waitingCount = document.getElementById('waitingCount');
@@ -145,6 +188,8 @@ export function render({ onAssign, onDelete, onEdit }) {
     li.appendChild(
       buildEntry(item, {
         showDate: false,
+        onPayment,
+        removing: pendingRemovals.has(item.id),
         highlight: false,
         actions: [
           makeButton('Edit', 'edit-btn', () => onEdit(item.id), 'edit'),
@@ -164,6 +209,8 @@ export function render({ onAssign, onDelete, onEdit }) {
     li.appendChild(
       buildEntry(item, {
         showDate: true,
+        onPayment,
+        removing: pendingRemovals.has(item.id),
         highlight: item.id === nextUpcomingId,
         actions: [
           makeButton(

@@ -101,10 +101,19 @@
       'phone-label   dayType-label'
       'phone-field   dayType-input'
       'phone-error   dayType-error'
-      'email-label   email-label'
-      'email-input   email-input'
-      'email-error   email-error'
+      'email-label   payment'
+      'email-input   payment'
+      'email-error   payment'
+      'save-error    save-error'
       'submit        submit';
+  }
+
+  #addPayment {
+    grid-area: payment;
+  }
+
+  #addError {
+    grid-area: save-error;
   }
 
   #bookingForm > label[for='name'] {

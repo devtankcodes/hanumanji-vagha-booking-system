@@ -20,6 +20,7 @@ import {
 } from '../utils/validators.js';
 import { showToast } from './notifications.js';
 
+let saving = false;
 let selectedId = null;
 // Email as it was when the modal opened, and the changed address the
 // "Did you mean ...?" hint was already shown for (shown once per address).
@@ -121,10 +122,12 @@ export function initEditModal({ onSuccess }) {
  * @param {number} id - The booking id to edit.
  */
 export function openEditModal(id) {
+  if (saving) return;
   const booking = getBookings().find((b) => b.id === id);
   if (!booking) return;
 
   selectedId = id;
+  document.getElementById('editSaveError').textContent = '';
   nameInput().value = booking.name;
   phoneInput().value = booking.phone;
   countryCodeInput().value = booking.countryCode || '+91';
@@ -153,11 +156,31 @@ export function openEditModal(id) {
 }
 
 function closeEditModal() {
+  if (saving) return;
   modal().classList.add('hidden');
   selectedId = null;
 }
 
-function handleSave() {
+function setSaving(busy) {
+  saving = busy;
+  const button = document.getElementById('saveEditBtn');
+  button.textContent = busy ? 'Saving…' : 'Save Changes';
+  for (const field of [
+    button,
+    document.getElementById('cancelEditBtn'),
+    nameInput(),
+    phoneInput(),
+    countryCodeInput(),
+    emailInput(),
+  ]) {
+    field.disabled = busy;
+  }
+}
+
+async function handleSave() {
+  if (saving) return;
+  const error = document.getElementById('editSaveError');
+  error.textContent = '';
   const name = nameInput().value.trim();
   const phone = cleanPhoneInput(phoneInput().value, countryCodeInput().value);
   const countryCode = countryCodeInput().value;
@@ -213,13 +236,18 @@ function handleSave() {
 
   if (hasError) return;
 
+  setSaving(true);
+  dayTypeInput().disabled = true;
   try {
-    updateBooking(selectedId, { name, phone, countryCode, email, dayType });
-    showToast(`${name}'s details updated.`, 'success');
-    closeEditModal();
-    onUpdated();
+    await updateBooking(selectedId, { name, phone, countryCode, email, dayType });
   } catch (err) {
-    phoneError().textContent = err.message;
-    phoneInput().classList.add('invalid');
+    error.textContent = err.message;
+    return;
+  } finally {
+    setSaving(false);
+    dayTypeInput().disabled = dayType === undefined;
   }
+  showToast(`${name}'s details updated.`, 'success');
+  closeEditModal();
+  onUpdated();
 }
