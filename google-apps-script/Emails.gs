@@ -16,7 +16,12 @@ var EMAIL_LOG_HEADERS = [
   'UPDATED_AT',
   'ERROR',
 ];
-var ENE = { TZ: 'Asia/Kolkata', ARCHIVE: 'Booking Archive', LOG: 'Email Logs', MAX_ATTEMPTS: 3 };
+var ENE = {
+  TZ: 'Asia/Kolkata',
+  ARCHIVE: 'Booking_Archive',
+  LOG: 'Email_Logs',
+  MAX_ATTEMPTS: 3,
+};
 function props_() {
   return PropertiesService.getScriptProperties();
 }
