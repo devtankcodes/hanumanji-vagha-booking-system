@@ -74,10 +74,11 @@ Only staff whose email is on an allowlist can read or change any data.
   Firebase ID token. `google-apps-script/Code.gs` has Google verify the token,
   then checks the user's email against `ALLOWED_EMAILS` (a Script Property).
   Anything else gets `Unauthorized.`
-- **Reads and writes:** reads are a `GET` (the response is read cross-origin).
-  Writes use a `no-cors` `POST`. The app reads the booking back before
-  confirming each save. For removals, it checks that the booking has left the
-  active list.
+- **Reads and writes** use the active Sheet. Apps Script checks the saved row
+  while it holds the booking lock and returns the actual record to the browser.
+  The client verifies that the response matches the requested change. If a POST
+  response is lost or unreadable, a targeted GET checks the result without
+  repeating the write. See [the performance update](SPEED_UPDATE.md).
 - **Email automation:** `Automations.gs` runs every five minutes; `Emails.gs`
   tracks and sends six transactional emails. See
   [EMAIL_SETUP.md](EMAIL_SETUP.md).
@@ -137,7 +138,7 @@ hanumanji-vagha-booking-system/
 │       ├── auth.js             # Firebase init, login/logout, auth guards,
 │       │                       # getIdToken()
 │       ├── config/
-│       │   ├── config.js       # Apps Script URL + sync retry settings
+│       │   ├── config.js       # Apps Script URL
 │       │   └── state.js        # In-memory booking list, loaded from sheet
 │       ├── services/
 │       │   ├── service.js      # Business rules: add/update/assign/delete,
@@ -249,8 +250,6 @@ Put the Web app URL into `frontend/js/config/config.js`:
 ```js
 export const CONFIG = {
   SHEET_API_URL: 'https://script.google.com/macros/s/XXXX/exec',
-  SHEET_SYNC_MAX_RETRIES: 2,
-  SHEET_SYNC_RETRY_DELAY_MS: 1500,
 };
 ```
 
@@ -368,7 +367,6 @@ if you still see old files.
 - Role-based access (view-only vs. edit)
 - Real database persistence as an alternative to Google Sheets, with a small
   server that verifies Firebase tokens
-- Surface write errors by switching writes away from `no-cors`
 - Continuous integration for the offline tests
 
 ## License

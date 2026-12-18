@@ -176,65 +176,87 @@ function ensureSheet_(ss, name, headers) {
   }
   return s;
 }
-function archiveRecord_(record, status, revision) {
-  var row = record.row.slice(),
-    c = record.cols,
-    archive = archiveSheet_();
-  row[c.status] = capitalize(status);
-  row[c.revision] = revision;
-  row[c.archivedAt] = new Date();
-  var archiveHeaders = archive.getDataRange().getValues()[0];
-  var activeHeaders = record.sheet.getDataRange().getValues()[0];
-  // Map by header rather than relying on identical order.
-  var mapped = archiveHeaders.map(function (h) {
-    var j = activeHeaders
-      .map(function (x) {
-        return String(x).trim().toUpperCase();
-      })
-      .indexOf(String(h).trim().toUpperCase());
-    if (j < 0) throw new Error('Archive schema mismatch.');
-    return row[j];
+function archiveRecord_(active, archive, record, status, revision) {
+  var id = record.booking.id;
+  if (archive.ids.has(id)) throw new Error('Booking already archived. Reload the app.');
+  var row = record.row.slice();
+  row[record.cols.status] = capitalize(status);
+  row[record.cols.revision] = revision;
+  row[record.cols.archivedAt] = new Date();
+
+  if (active.header.length !== archive.header.length) throw new Error('Archive schema mismatch.');
+  var names = active.header.map(function (name) {
+    return String(name).trim().toUpperCase();
   });
-  if (activeHeaders.length !== archiveHeaders.length) throw new Error('Archive schema mismatch.');
-  if (!getRecord_(archive, record.booking.id)) {
-    writeRow_(archive, archive.getLastRow() + 1, mapped);
-    SpreadsheetApp.flush();
-  }
-  record.sheet.deleteRow(record.index);
+  var mapped = archive.header.map(function (header) {
+    var pos = names.indexOf(String(header).trim().toUpperCase());
+    if (pos < 0) throw new Error('Archive schema mismatch.');
+    return row[pos];
+  });
+  var target = archive.last + 1;
+  writeRow_(archive.sheet, target, mapped);
   SpreadsheetApp.flush();
+  // Keep the original until the archive copy is present and verified.
+  var saved = readBookingAt_(archive, target, id);
+  if (saved.booking.revision !== revision || saved.booking.status !== status) {
+    throw new Error('Check the booking archive before trying again.');
+  }
+  archive.ids.set(id, target);
+  archive.last = target;
+  active.sheet.deleteRow(record.index);
+  SpreadsheetApp.flush();
+  return saved;
 }
+
 function runEmailAutomation() {
   return withBookingLock_(function () {
-    reconcileStaged_();
-    var active = bookingSheet_(),
-      rows = active.getDataRange().getValues(),
-      c = getColumnIndexes(rows[0]);
+    // All indexes are local to this lock. Nothing carries over to another save.
+    var ss = bookingSpreadsheet_();
+    var active = bookingTable_(bookingSheet_(ss), true);
+    var archive = bookingTable_(archiveSheet_(ss), false);
+    var queue = emailQueue_(ss);
+    var archived = new Map();
+    function lookup(id) {
+      var key = String(id);
+      if (!archive.ids.has(key)) return lookupBooking_(active, key);
+      if (!archived.has(key)) archived.set(key, lookupBooking_(archive, key));
+      return archived.get(key);
+    }
+    reconcileStaged_(queue, lookup);
     var today = todayIso_(),
-      time = timeIst_(),
-      startDate = props_().getProperty('VAGHA_EMAIL_START_DATE');
-    // Work backwards because archiveRecord_ removes rows. A previous partial archive is repaired here.
-    for (var i = rows.length - 1; i >= 1; i--) {
-      if (!rows[i][c.id]) continue;
-      var b = rowBooking_(rows[i], c);
-      if (getRecord_(archiveSheet_(), b.id)) {
-        active.deleteRow(i + 1);
+      tomorrow = shiftDate_(today, 1),
+      time = timeIst_();
+    var startDate = props_().getProperty('VAGHA_EMAIL_START_DATE');
+    var removed = false;
+    // Work backwards so each stored row number is valid until it is processed.
+    for (var i = active.rows.length - 1; i >= 1; i--) {
+      var row = active.rows[i],
+        id = row[active.cols.id];
+      if (!id) continue;
+      if (archive.ids.has(String(id))) {
+        active.sheet.deleteRow(i + 1);
+        removed = true;
         continue;
       }
-      if (b.status !== 'confirmed' || !validIso_(b.date)) continue;
+      if (String(row[active.cols.status]).toLowerCase() !== 'confirmed') continue;
+      var record = bookingRecord_(active, i + 1, row),
+        b = record.booking;
+      if (!validIso_(b.date)) continue;
       if (b.date < today && time >= '08:00') {
-        if (b.date >= startDate) queueEvent_(b, 'Thank You', '', true);
-        archiveRecord_(
-          { row: rows[i], cols: c, sheet: active, index: i + 1, booking: b },
-          'completed',
-          b.revision,
-        );
-      } else if (b.date === shiftDate_(today, 1) && time >= '21:30' && !isAlreadySent_(b.emailSent))
-        queueEvent_(b, 'Reminder', '', false);
+        if (b.date >= startDate) queueWorkerEvent_(queue, b, 'Thank You', true);
+        archived.set(b.id, archiveRecord_(active, archive, record, 'completed', b.revision));
+        removed = true;
+      } else if (b.date === tomorrow && time >= '21:30' && !isAlreadySent_(b.emailSent)) {
+        queueWorkerEvent_(queue, b, 'Reminder', false);
+      }
     }
-    reconcileStaged_();
-    processEmailQueue_();
+    // Rebuild once after deletions so reminder flags never use shifted row numbers.
+    if (removed) active = bookingTable_(active.sheet, true);
+    reconcileStaged_(queue, lookup);
+    processEmailQueue_(queue, lookup);
   });
 }
+
 function checkEmailSetup() {
   var ss = bookingSpreadsheet_();
   Logger.log(

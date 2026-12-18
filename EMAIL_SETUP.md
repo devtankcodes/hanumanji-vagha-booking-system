@@ -139,13 +139,15 @@ periodically reviewed because the archive contains personal data.
 
 ## Limitations and operational notes
 
-- The existing cross-origin frontend uses opaque `no-cors` POST responses and
-  optimistic local updates. Writes in a single browser are now serialized, but
-  the frontend cannot verify server acceptance of a POST. Reload and inspect the
-  sheet if a save appears wrong. Multiple staff can still edit stale copies;
-  server-side locking, duplicate checks and archived-ID protection reduce
-  conflicts, but there is no full optimistic concurrency protocol. All email
-  decisions use persisted backend state.
+- The frontend checks the saved record in the POST response. An unreadable
+  response triggers a separate lookup by booking ID. If verification fails,
+  reload and inspect the sheet before trying again. Staff can still edit stale
+  copies. The server serializes writes and protects dates, archived IDs and
+  completed payments.
+- By default, registration, confirmation, rescheduling and cancellation continue
+  to attempt delivery during the save. Setting `DEFER_BOOKING_EMAILS` to `true`
+  in `Emails.gs` moves these attempts to the existing scheduled worker. See
+  [the performance update](SPEED_UPDATE.md) before changing this option.
 - The scheduler also works when the website is closed. Triggers have quota and
   runtime limits, and actual capacity depends on the Google account. No live
   quota or sender permissions have been verified in this package. High-volume

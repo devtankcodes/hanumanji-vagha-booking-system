@@ -1,38 +1,82 @@
 import { getIdToken } from '../auth.js';
 import { CONFIG } from '../config/config.js';
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function sendToSheet(payload, { attempt = 1 } = {}) {
+// Apps Script's ContentService redirects to a one-time URL. Keep the POST
+// simple (text/plain, no custom headers) so it can be read without preflight.
+// One user action sends at most one mutation, even if the response is lost.
+async function sendToSheet(payload) {
+  const idToken = await getIdToken();
   try {
-    const idToken = await getIdToken();
-    await fetch(CONFIG.SHEET_API_URL, {
+    const response = await fetch(CONFIG.SHEET_API_URL, {
       method: 'POST',
-      mode: 'no-cors',
+      mode: 'cors',
+      redirect: 'follow',
+      credentials: 'omit',
       signal: AbortSignal.timeout?.(30000),
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({ ...payload, idToken }),
     });
-  } catch (err) {
-    // Preserve the existing retry policy for non-payment writes. A registration
-    // or payment may have landed even when its response was lost.
-    if (payload.paymentStatus === undefined && attempt <= CONFIG.SHEET_SYNC_MAX_RETRIES) {
-      await sleep(CONFIG.SHEET_SYNC_RETRY_DELAY_MS);
-      return sendToSheet(payload, { attempt: attempt + 1 });
-    }
-    console.error(`Google Sheet sync failed after ${attempt} attempts:`, err);
+    if (!response.ok || response.type === 'opaque') return null;
+    return await response.json();
+  } catch {
+    // The write may already be durable. Check the row instead of posting again.
+    return null;
   }
 }
 
-// A no-cors response cannot tell us whether Apps Script accepted a change.
-// Keep each write and its read-back together before starting the next write.
+// Only display recognized business errors. Server internals never belong in the UI.
+function saveError(message, fallback) {
+  const detail = String(message || '').replace(/^Error:\s*/, '');
+  if (detail === 'Date already booked.')
+    return 'Date already booked. Reload and choose another date.';
+  if (detail === 'Phone already registered.') return 'This phone number is already registered.';
+  if (detail.includes('already Paid'))
+    return 'This booking is already Paid. Reload to see the locked status.';
+  if (detail.startsWith('Session expired.') || detail === 'Unauthorized.')
+    return 'Sign in again to save changes.';
+  if (detail.startsWith('Booking already archived.'))
+    return 'This booking is archived. Reload the list.';
+  if (detail.startsWith('Registration ID already exists.'))
+    return 'Registration already exists. Reload the list.';
+  if (detail.startsWith('Payment status changed.'))
+    return 'Payment status changed. Reload the list before editing.';
+  return fallback;
+}
+
+let timingListener;
+export function onSaveTiming(listener) {
+  timingListener = listener;
+}
+
+function reportTiming(started, requests) {
+  if (!timingListener) return;
+  try {
+    timingListener({ duration: performance.now() - started, requests });
+  } catch {
+    // A diagnostic display must never turn a confirmed save into an error.
+  }
+}
+
+// Preserve save order within this tab. A rejection must not block the next save.
 let writeQueue = Promise.resolve();
 function postToSheet(payload, operation) {
+  const started = performance.now();
   const task = writeQueue.then(async () => {
-    await sendToSheet(payload);
-    return verifySavedBooking(payload, operation);
+    const reply = await sendToSheet(payload);
+    const failure = `Could not verify the ${operation}. Reload and check the list before trying again.`;
+    if (reply?.result === 'error') throw new Error(saveError(reply.message, failure));
+    const direct = reply?.result === 'success' && String(reply.id) === String(payload.id);
+    const removed = direct && payload.action === 'delete' && reply.removed === true;
+    const row =
+      direct && payload.action !== 'delete' && String(reply.booking?.id) === String(payload.id)
+        ? reply.booking
+        : null;
+    let saved;
+    if (!removed) {
+      saved = await verifySavedBooking(payload, failure, row);
+    }
+    reportTiming(started, removed || row ? 1 : 2);
+    return saved;
   });
   writeQueue = task.catch(() => {});
   return task;
@@ -49,14 +93,19 @@ function matchesBooking(saved, payload) {
   );
 }
 
-async function verifySavedBooking(payload, operation) {
-  const failure = `Could not verify the ${operation}. Reload and check the list before trying again.`;
+async function verifySavedBooking(payload, failure, row) {
   let saved;
-  try {
-    const { bookings } = await fetchBookingsFromSheet(payload.id);
-    saved = bookings.find((b) => String(b.id) === String(payload.id));
-  } catch {
-    throw new Error(failure);
+  if (row && payload.action !== 'delete') {
+    saved = normalizeBooking(row);
+  } else {
+    // Older deployments, blocked responses and transport failures use a
+    // single authenticated recovery read restricted to this booking ID.
+    try {
+      const { bookings } = await fetchBookingsFromSheet(payload.id);
+      saved = bookings.find((b) => String(b.id) === String(payload.id));
+    } catch {
+      throw new Error(failure);
+    }
   }
   // A cancellation succeeds in the UI only after the active record has gone.
   if (payload.action === 'delete') {
@@ -104,9 +153,9 @@ export function syncBookingToSheet(booking, { create = false } = {}) {
     email: booking.email || '',
   };
   // A profile edit or date change must never overwrite a payment from another device.
-  if (create && booking.paymentStatus) {
+  if (create) {
     payload.action = 'create';
-    payload.paymentStatus = booking.paymentStatus;
+    if (booking.paymentStatus) payload.paymentStatus = booking.paymentStatus;
   }
   return postToSheet(payload, create ? 'registration' : 'booking update');
 }
@@ -197,13 +246,7 @@ function paymentSetupNotice(data, url) {
   return `The web app${suffix} could not find PAYMENT_STATUS on both tabs. Check row 1 of the configured bookings tab and Booking Archive.`;
 }
 
-// Fetches every devotee row from the sheet and maps it back into the
-// app's booking shape. Unlike postToSheet, this is a plain GET (no
-// no-cors) so the response can actually be read — Apps Script Web Apps
-// deployed with "Anyone" access serve GET responses with the necessary
-// headers for this to work cross-origin. If you see a CORS error in the
-// browser console instead of data, double-check the deployment's access
-// setting is "Anyone", not "Anyone with Google account".
+// Fetch the active list at startup, or one record during recovery.
 export async function fetchBookingsFromSheet(bookingId) {
   const idToken = await getIdToken();
   const url = new URL(CONFIG.SHEET_API_URL);

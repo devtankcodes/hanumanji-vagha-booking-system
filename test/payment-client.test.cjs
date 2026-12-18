@@ -1,5 +1,5 @@
 // Run the real client services and Apps Script together without network access.
-// The mock transport returns an opaque POST, just like the deployed frontend sees.
+// Cover verified POSTs as well as blocked, lost and old-format responses.
 const assert = require('node:assert/strict');
 const { registerHooks } = require('node:module');
 const { URL } = require('node:url');
@@ -38,13 +38,24 @@ async function mockClient(t) {
   const reads = [];
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     if (options.method === 'POST') {
-      assert.equal(options.mode, 'no-cors');
+      assert.equal(options.mode, 'cors');
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.redirect, 'follow');
+      assert.deepEqual(options.headers, { 'Content-Type': 'text/plain;charset=utf-8' });
       writes.push(JSON.parse(options.body));
-      if (!mock.failNextWrite) {
-        ctx.doPost({ postData: { contents: options.body } });
+      if (mock.failNextWrite) {
+        mock.failNextWrite = false;
+        return { type: 'opaque' };
       }
-      mock.failNextWrite = false;
-      return { type: 'opaque' };
+      const response = ctx.doPost({ postData: { contents: options.body } });
+      if (mock.opaque) return { type: 'opaque' };
+      if (mock.loseReply) throw new Error('Connection interrupted after save');
+      if (mock.oldReply) {
+        delete response.booking;
+        delete response.removed;
+      }
+      if (mock.changeReply) mock.changeReply(response);
+      return { type: 'cors', ok: true, json: async () => response };
     }
     const params = Object.fromEntries(new URL(url).searchParams);
     assert.equal(options.cache, 'no-store');
@@ -75,15 +86,17 @@ test('client verifies registrations and payments and keeps the previous state on
   const { id } = await service.addBooking(details);
   assert.equal(get(id).paymentStatus, 'pending');
   assert.equal(writes.at(-1).action, 'create');
-  assert.equal(reads.at(-1).bookingId, String(id));
+  assert.equal(reads.length, 1, 'a verified save needs no extra GET after initial load');
   await assert.rejects(service.addBooking(details), /already registered/);
   await assert.rejects(service.updatePaymentStatus(id, 'invalid'), /Pending or Paid/);
   mock.failNextWrite = true;
   await assert.rejects(service.updatePaymentStatus(id, 'paid'), /Could not verify/);
   assert.equal(get(id).paymentStatus, 'pending');
+  mock.opaque = true;
   mock.failNextRead = true;
   await assert.rejects(service.updatePaymentStatus(id, 'paid'), /Could not verify/);
   assert.equal(get(id).paymentStatus, 'pending');
+  mock.opaque = false;
   // The last write landed even though the verification request failed.
   await state.loadBookingsFromSheet();
   assert.equal(get(id).paymentStatus, 'paid');
@@ -182,14 +195,14 @@ test('a competing confirmation cannot produce a false success or move the waitin
   post(booking(32, { email: '', idToken: 'test-token', status: 'confirmed', date }));
   const saving = service.assignBooking(31, date);
   assert.equal(target().status, 'waiting');
-  await assert.rejects(saving, /Could not verify/);
+  await assert.rejects(saving, /already booked/);
   assert.equal(target().status, 'waiting');
   assert.equal(target().date, null);
   await service.assignBooking(31, '2040-03-16');
   assert.equal(target().date, '2040-03-16');
   assert.equal(target().status, 'confirmed');
   assert.equal(target().paymentStatus, 'pending');
-  await assert.rejects(service.assignBooking(31, date), /Could not verify/);
+  await assert.rejects(service.assignBooking(31, date), /already booked/);
   assert.equal(target().date, '2040-03-16');
 });
 
@@ -210,6 +223,7 @@ test('failed changes and missing read-back data do not remove or relabel a booki
     /Could not verify/,
   );
   assert.equal(target().name, 'Demo Name');
+  mock.opaque = true;
   mock.failNextRead = true;
   await assert.rejects(service.assignBooking(id, '2040-03-09'), /Could not verify/);
   assert.equal(target().status, 'waiting');
@@ -228,4 +242,79 @@ test('failed changes and missing read-back data do not remove or relabel a booki
   assert.equal(target(), undefined);
   await state.loadBookingsFromSheet();
   assert.equal(target(), undefined);
+});
+
+test('each successful save is verified by one POST and does not require a second app call', async (t) => {
+  const { state, service, reads, writes } = await mockClient(t);
+  const sync = await import('../frontend/js/services/sheets-sync.js');
+  const measures = [];
+  sync.onSaveTiming((entry) => measures.push(entry));
+  t.after(() => sync.onSaveTiming(null));
+  await state.loadBookingsFromSheet();
+  const details = { name: 'Example Person', phone: '9000112211', dayType: 'Special' };
+  const { id } = await service.addBooking(details);
+  await service.updatePaymentStatus(id, 'paid');
+  await service.updateBooking(id, { ...details, name: 'Changed Name' });
+  await service.assignBooking(id, '2040-04-06');
+  await service.deleteBooking(id);
+  assert.equal(writes.length, 5);
+  assert.equal(reads.length, 1);
+  assert.equal(
+    state.getBookings().some((b) => b.id === id),
+    false,
+  );
+  assert.deepEqual(
+    measures.map((m) => m.requests),
+    [1, 1, 1, 1, 1],
+  );
+  assert.ok(measures.every((m) => m.duration >= 0 && Object.keys(m).length === 2));
+});
+
+test('lost responses, legacy servers and blocked redirects trigger one read with no second write', async (t) => {
+  const { state, service, reads, writes, mock, fixture } = await mockClient(t);
+  await state.loadBookingsFromSheet();
+  mock.loseReply = true;
+  const { id } = await service.addBooking({
+    name: 'Demo Person',
+    phone: '9000112212',
+    dayType: 'Special',
+  });
+  assert.equal(fixture.logs(id, 'Registration').length, 1);
+  mock.loseReply = false;
+  mock.oldReply = true;
+  await service.updatePaymentStatus(id, 'paid');
+  mock.oldReply = false;
+  mock.opaque = true;
+  await service.assignBooking(id, '2040-05-12');
+  assert.equal(state.getBookings().find((b) => b.id === id).paymentStatus, 'paid');
+  await service.deleteBooking(id);
+  assert.equal(writes.length, 4);
+  assert.equal(reads.length, 5);
+  assert.ok(reads.slice(1).every((params) => params.bookingId === String(id)));
+  assert.equal(fixture.logs(id, 'Cancellation').length, 1);
+});
+
+test('a readable conflict never shows a false confirmation or blindly retries a write', async (t) => {
+  const { state, service, reads, writes, fixture } = await mockClient(t);
+  fixture.post(fixture.booking(88, { idToken: 'test-token' }));
+  await state.loadBookingsFromSheet();
+  fixture.post(
+    fixture.booking(89, { idToken: 'test-token', date: '2040-05-12', status: 'confirmed' }),
+  );
+  await assert.rejects(service.assignBooking(88, '2040-05-12'), /already booked/);
+  assert.equal(state.getBookings().find((b) => b.id === 88).status, 'waiting');
+  assert.equal(writes.length, 1);
+  assert.equal(reads.length, 1);
+});
+
+test('a mismatched row in the POST cannot mark a payment successful', async (t) => {
+  const { state, service, mock } = await mockClient(t);
+  await state.loadBookingsFromSheet();
+  mock.changeReply = (reply) => {
+    reply.booking.paymentStatus = 'pending';
+  };
+  await assert.rejects(service.updatePaymentStatus(901, 'paid'), /Could not verify/);
+  assert.equal(state.getBookings().find((b) => b.id === 901).paymentStatus, '');
+  await state.loadBookingsFromSheet();
+  assert.equal(state.getBookings().find((b) => b.id === 901).paymentStatus, 'paid');
 });

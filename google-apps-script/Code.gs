@@ -40,7 +40,9 @@ function getColumnIndexes(headerRow) {
 // Blank historical cells have no recorded status. Never infer payment from
 // whether the manager assigned a date.
 function readPaymentStatus_(value) {
-  var status = String(value || '').trim().toLowerCase();
+  var status = String(value || '')
+    .trim()
+    .toLowerCase();
   return status === 'paid' || status === 'pending' ? status : '';
 }
 
@@ -51,13 +53,89 @@ function validatePaymentStatus_(status) {
   return status;
 }
 
+// A short-lived view for one request or one locked worker pass. Never cache
+// mutable rows between managers. Full rows are needed for duplicate checks.
+// Payments, archives and recovery reads need only the header and the ID column.
+function bookingTable_(sheet, full) {
+  var rows = full ? sheet.getDataRange().getValues() : null;
+  var header = rows
+    ? rows[0]
+    : sheet.getRange(1, 1, 1, Math.max(1, sheet.getLastColumn())).getValues()[0];
+  var cols = getColumnIndexes(header);
+  var last = rows ? rows.length : sheet.getLastRow();
+  var ids = new Map();
+  if (last > 1) {
+    var data = rows || sheet.getRange(2, cols.id + 1, last - 1, 1).getValues();
+    for (var i = rows ? 1 : 0; i < data.length; i++) {
+      var value = data[i][rows ? cols.id : 0];
+      if (value && !ids.has(String(value))) ids.set(String(value), i + (rows ? 1 : 2));
+    }
+  }
+  return { sheet: sheet, header: header, cols: cols, rows: rows, ids: ids, last: last };
+}
+
+function bookingRecord_(table, index, row) {
+  return {
+    sheet: table.sheet,
+    index: index,
+    row: row,
+    cols: table.cols,
+    booking: rowBooking_(row, table.cols),
+  };
+}
+
+// Use raw ID values (not displayed numbers) and check the ID again before
+// trusting a targeted read. A row can move if somebody edits Sheets directly.
+function readBookingAt_(table, index, id) {
+  var row = table.sheet.getRange(index, 1, 1, table.header.length).getValues()[0];
+  if (String(row[table.cols.id]) !== String(id))
+    throw new Error('Booking changed. Reload the list.');
+  return bookingRecord_(table, index, row);
+}
+
+function lookupBooking_(table, id) {
+  var index = table.ids.get(String(id));
+  if (!index) return null;
+  if (table.rows) return bookingRecord_(table, index, table.rows[index - 1]);
+  return readBookingAt_(table, index, id);
+}
+
+// Keep GET and verified POST responses identical. Do not include internal
+// notification revisions, email log entries or authentication data.
+function publicBooking_(row, cols) {
+  var created = row[cols.createdAt];
+  return {
+    id: row[cols.id],
+    name: row[cols.name],
+    phone: row[cols.phone],
+    email: row[cols.email] ? String(row[cols.email]).trim() : '',
+    date: formatCellDate(row[cols.date]),
+    dayType: row[cols.sevaType],
+    status: String(row[cols.status] || '').toLowerCase(),
+    paymentStatus: readPaymentStatus_(row[cols.paymentStatus]),
+    createdAt: created instanceof Date ? created.toISOString() : created,
+  };
+}
+
+function savedBookingResponse_(record) {
+  var saved = publicBooking_(record.row, record.cols);
+  return jsonResponse({
+    result: 'success',
+    id: saved.id,
+    paymentStatus: saved.paymentStatus,
+    booking: saved,
+  });
+}
+
 // Called under the same lock as assignment and archival. Change only the
 // payment cell, so no stale contact details or email flags get written back.
-function updatePayment_(record, data) {
+function updatePayment_(table, record, data) {
   if (!record) throw new Error('Booking not found. Reload the list.');
   var booking = record.booking;
-  if (['waiting', 'confirmed'].indexOf(booking.status) === -1 ||
-      (booking.status === 'confirmed' && booking.date < todayIso_())) {
+  if (
+    ['waiting', 'confirmed'].indexOf(booking.status) === -1 ||
+    (booking.status === 'confirmed' && booking.date < todayIso_())
+  ) {
     throw new Error('Payment can only be updated on an active booking.');
   }
   var column = record.cols.paymentStatus;
@@ -76,8 +154,12 @@ function updatePayment_(record, data) {
     }
     record.sheet.getRange(record.index, column + 1).setValue(capitalize(next));
     SpreadsheetApp.flush();
+    record = readBookingAt_(table, record.index, data.id);
+    if (readPaymentStatus_(record.row[column]) !== next) {
+      throw new Error('Payment did not match the saved row. Reload the list.');
+    }
   }
-  return jsonResponse({result: 'success', id: booking.id, paymentStatus: next});
+  return savedBookingResponse_(record);
 }
 
 function doPost(e) {
@@ -89,56 +171,89 @@ function doPost(e) {
       // Waiting for the sheet lock can cross the 24-hour deadline. Recheck
       // before touching the sheet. The same verified token is normally cached.
       verifyUser(data.idToken);
-      var sheet = bookingSheet_();
-      reconcileStaged_(data.id);
-      var archived = getRecord_(archiveSheet_(), data.id);
-      if (archived) {
+      var ss = bookingSpreadsheet_();
+      var sheet = bookingSheet_(ss);
+      var archive = bookingTable_(archiveSheet_(ss), false);
+      var wasArchived = archive.ids.has(String(data.id));
+      var oneRow = wasArchived || data.action === 'payment' || data.action === 'delete';
+      var active = bookingTable_(sheet, !oneRow);
+      var record = lookupBooking_(active, data.id);
+      if (wasArchived) {
         // Never allow a delayed client retry to resurrect an archived booking.
-        var duplicate = getRecord_(sheet,data.id);
-        if (duplicate) sheet.deleteRow(duplicate.index);
-        if (data.action === 'delete') return jsonResponse({result:'success',action:'already archived',id:data.id});
+        if (record) sheet.deleteRow(record.index);
+        if (data.action === 'delete') return removedBooking_(data.id, 'already archived');
         throw new Error('Booking already archived. Reload the app.');
       }
-      var record = getRecord_(sheet, data.id);
-      if (data.action === 'payment') return updatePayment_(record, data);
+      // Payment has no email event. It must not scan, reconcile or send the email queue.
+      if (data.action === 'payment') return updatePayment_(active, record, data);
       if (data.action === 'create' && record) {
         // A repeated registration or an ID collision must not edit a booking.
         throw new Error('Registration ID already exists. Check the list.');
       }
-      var values = sheet.getDataRange().getValues();
-      var cols = getColumnIndexes(values[0]);
+      var values = active.rows;
+      var cols = active.cols;
       var previous = record && record.booking;
       if (data.action === 'delete') {
-        if (!record) return jsonResponse({result:'success',action:'already absent',id:data.id});
+        if (!record) return removedBooking_(data.id, 'already absent');
         if (previous.status === 'confirmed' && previous.date && previous.date < todayIso_()) {
           // Older cached clients used delete to clean up completed bookings.
           // Leave them to the 8 AM worker, never send a false cancellation.
-          return jsonResponse({result:'success',action:'completion scheduled',id:data.id});
+          return jsonResponse({ result: 'success', action: 'completion scheduled', id: data.id });
         }
         var cancelRevision = Utilities.getUuid();
-        var cancelled = Object.assign({},previous,{status:'cancelled',revision:cancelRevision});
-        if (previous.status === 'confirmed') queueEvent_(cancelled,'Cancellation','',true);
-        archiveRecord_(record,'cancelled',cancelRevision);
-        finishBookingEvents_(data.id);
-        return jsonResponse({result:'success',action:'cancelled',id:data.id});
+        var cancelled = Object.assign({}, previous, {
+          status: 'cancelled',
+          revision: cancelRevision,
+        });
+        var cancelEvent =
+          previous.status === 'confirmed'
+            ? stageBookingEvent_(ss, cancelled, 'Cancellation', '')
+            : null;
+        var archivedRecord = archiveRecord_(active, archive, record, 'cancelled', cancelRevision);
+        finishBookingEvent_(cancelEvent, archivedRecord);
+        return removedBooking_(data.id, 'cancelled');
       }
       if (data.action && data.action !== 'create') throw new Error('Unknown action.');
-      var name = String(data.name || '').trim(), phone = String(data.phone || '').trim();
-      var email = String(data.email || '').trim().toLowerCase();
-      var date = String(data.date || ''), status = String(data.status || '').toLowerCase(), seva = String(data.occasion || '');
-      if (!name || !phone || name.length > 200 || phone.length > 50 || email.length > 254) throw new Error('Invalid name, phone or email.');
+      var name = String(data.name || '').trim(),
+        phone = String(data.phone || '').trim();
+      var email = String(data.email || '')
+        .trim()
+        .toLowerCase();
+      var date = String(data.date || ''),
+        status = String(data.status || '').toLowerCase(),
+        seva = String(data.occasion || '');
+      if (!name || !phone || name.length > 200 || phone.length > 50 || email.length > 254)
+        throw new Error('Invalid name, phone or email.');
       if (email && !isPlausibleEmail_(email)) throw new Error('Invalid email address.');
-      if (['Friday','Special'].indexOf(seva) === -1 || ['waiting','confirmed'].indexOf(status) === -1) throw new Error('Invalid booking status or Seva type.');
-      if (status === 'waiting' && date || status === 'confirmed' && !validIso_(date)) throw new Error('Invalid booking date.');
-      if (previous && previous.status === 'confirmed' && previous.date < todayIso_()) throw new Error('Past bookings cannot be edited.');
-      if (previous && previous.status === 'confirmed' && (status !== 'confirmed' || seva !== previous.seva)) throw new Error('Confirmed Seva type/status cannot be changed.');
+      if (
+        ['Friday', 'Special'].indexOf(seva) === -1 ||
+        ['waiting', 'confirmed'].indexOf(status) === -1
+      )
+        throw new Error('Invalid booking status or Seva type.');
+      if ((status === 'waiting' && date) || (status === 'confirmed' && !validIso_(date)))
+        throw new Error('Invalid booking date.');
+      if (previous && previous.status === 'confirmed' && previous.date < todayIso_())
+        throw new Error('Past bookings cannot be edited.');
+      if (
+        previous &&
+        previous.status === 'confirmed' &&
+        (status !== 'confirmed' || seva !== previous.seva)
+      )
+        throw new Error('Confirmed Seva type/status cannot be changed.');
       if (date && date < todayIso_()) throw new Error('Booking date is in the past.');
-      if (date && seva === 'Friday' && new Date(date+'T00:00:00Z').getUTCDay() !== 5) throw new Error('Friday Seva requires a Friday.');
-      for (var i=1;i<values.length;i++) {
-        var other=values[i];
-        if (!other[cols.id] || String(other[cols.id])===String(data.id)) continue;
-        if (String(other[cols.phone]).replace(/\s/g,'')===phone.replace(/\s/g,'')) throw new Error('Phone already registered.');
-        if (date && String(other[cols.status]).toLowerCase()==='confirmed' && formatCellDate(other[cols.date])===date) throw new Error('Date already booked.');
+      if (date && seva === 'Friday' && new Date(date + 'T00:00:00Z').getUTCDay() !== 5)
+        throw new Error('Friday Seva requires a Friday.');
+      for (var i = 1; i < values.length; i++) {
+        var other = values[i];
+        if (!other[cols.id] || String(other[cols.id]) === String(data.id)) continue;
+        if (String(other[cols.phone]).replace(/\s/g, '') === phone.replace(/\s/g, ''))
+          throw new Error('Phone already registered.');
+        if (
+          date &&
+          String(other[cols.status]).toLowerCase() === 'confirmed' &&
+          formatCellDate(other[cols.date]) === date
+        )
+          throw new Error('Date already booked.');
       }
       var row = record ? record.row.slice() : new Array(values[0].length).fill('');
       // Only registration can set the initial value. All subsequent contact
@@ -150,27 +265,45 @@ function doPost(e) {
         throw new Error('Run setupPaymentTracking first.');
       }
       var oldDate = previous ? previous.date : '';
-      var eventType = !previous ? (status==='waiting'?'Registration':'Confirmation') : previous.status==='waiting' && status==='confirmed' ? 'Confirmation' : previous.status==='confirmed' && date!==oldDate ? 'Rescheduling' : '';
+      var eventType = !previous
+        ? status === 'waiting'
+          ? 'Registration'
+          : 'Confirmation'
+        : previous.status === 'waiting' && status === 'confirmed'
+          ? 'Confirmation'
+          : previous.status === 'confirmed' && date !== oldDate
+            ? 'Rescheduling'
+            : '';
       var revision = eventType ? Utilities.getUuid() : previous.revision;
-      row[cols.id]=data.id; row[cols.name]=name; row[cols.phone]=phone; row[cols.email]=email;
-      row[cols.date]=parseIsoDateLocal(date); row[cols.sevaType]=seva; row[cols.status]=capitalize(status);
-      row[cols.createdAt]=record ? row[cols.createdAt] : new Date(); row[cols.revision]=revision;
-      if (!previous || oldDate!==date) row[cols.emailSent]='';
-      if (eventType) queueEvent_(rowBooking_(row,cols),eventType,oldDate,true);
-      var target = record ? record.index : sheet.getLastRow()+1;
-      writeRow_(sheet,target,row);
-      if (date) sheet.getRange(target,cols.date+1).setNumberFormat('dd/mm/yyyy');
+      row[cols.id] = data.id;
+      row[cols.name] = name;
+      row[cols.phone] = phone;
+      row[cols.email] = email;
+      row[cols.date] = parseIsoDateLocal(date);
+      row[cols.sevaType] = seva;
+      row[cols.status] = capitalize(status);
+      row[cols.createdAt] = record ? row[cols.createdAt] : new Date();
+      row[cols.revision] = revision;
+      if (!previous || oldDate !== date) row[cols.emailSent] = '';
+      var staged = eventType
+        ? stageBookingEvent_(ss, rowBooking_(row, cols), eventType, oldDate)
+        : null;
+      var target = record ? record.index : active.last + 1;
+      writeRow_(sheet, target, row);
+      if (date) sheet.getRange(target, cols.date + 1).setNumberFormat('dd/mm/yyyy');
       SpreadsheetApp.flush();
-      finishBookingEvents_(data.id);
-      return jsonResponse({result:'success',id:data.id});
+      // Verify the actual stored row while this writer still owns the lock.
+      var saved = readBookingAt_(active, target, data.id);
+      finishBookingEvent_(staged, saved);
+      return savedBookingResponse_(saved);
     });
-  } catch(error) { return jsonResponse({result:'error',message:error.toString()}); }
+  } catch (error) {
+    return jsonResponse({ result: 'error', message: error.toString() });
+  }
 }
 
-// A committed booking must never be reported as failed just because email fails.
-function finishBookingEvents_(id) {
-  try { reconcileStaged_(id); processEmailQueue_(id); }
-  catch(err) { console.error('Email processing deferred: ' + err); }
+function removedBooking_(id, action) {
+  return jsonResponse({ result: 'success', id: id, action: action, removed: true });
 }
 
 function doGet(e) {
@@ -178,45 +311,33 @@ function doGet(e) {
     var params = (e && e.parameter) || {};
     verifyUser(params.idToken);
 
-    var sheet = bookingSheet_();
-    var data = sheet.getDataRange().getValues();
-    var cols = getColumnIndexes(data[0]);
+    var ss = bookingSpreadsheet_();
+    var active = bookingTable_(bookingSheet_(ss), !params.bookingId);
+    var archive = bookingTable_(archiveSheet_(ss), false);
     var bookings = [];
-    var archivedRows = archiveSheet_().getDataRange().getValues();
-    var archiveCols = getColumnIndexes(archivedRows[0]);
-    var archivedIds = new Set(archivedRows.slice(1).map(function(r){return String(r[archiveCols.id]);}));
-
-    // Row 1 is the header, so data rows start at index 1.
-    for (var i = 1; i < data.length; i++) {
-      var row = data[i];
-      if (!row[cols.id] || archivedIds.has(String(row[cols.id]))) continue;
-      if (params.bookingId && String(row[cols.id]) !== String(params.bookingId)) continue;
-
-      var createdAt = row[cols.createdAt];
-      bookings.push({
-        id: row[cols.id],
-        name: row[cols.name],
-        phone: row[cols.phone],
-        email: row[cols.email] ? String(row[cols.email]).trim() : '',
-        date: formatCellDate(row[cols.date]),
-        dayType: row[cols.sevaType],
-        // Sheet stores "Waiting"/"Confirmed" for readability; the app's
-        // own logic checks lowercase ("waiting"/"confirmed"), so it's
-        // normalized back here.
-        status: (row[cols.status] || '').toString().toLowerCase(),
-        paymentStatus: readPaymentStatus_(row[cols.paymentStatus]),
-        createdAt: createdAt instanceof Date ? createdAt.toISOString() : createdAt,
-      });
+    if (params.bookingId) {
+      // Recovery after an interrupted save must not download all booking rows.
+      var record = lookupBooking_(active, params.bookingId);
+      if (record && !archive.ids.has(record.booking.id)) {
+        bookings.push(publicBooking_(record.row, record.cols));
+      }
+    } else {
+      for (var i = 1; i < active.rows.length; i++) {
+        var row = active.rows[i];
+        var id = row[active.cols.id];
+        if (id && !archive.ids.has(String(id))) bookings.push(publicBooking_(row, active.cols));
+      }
     }
 
     var paymentHeaders = {
-      bookings: cols.paymentStatus >= 0,
-      archive: archiveCols.paymentStatus >= 0,
+      bookings: active.cols.paymentStatus >= 0,
+      archive: archive.cols.paymentStatus >= 0,
     };
     return jsonResponse({
       result: 'success',
       paymentTracking: paymentHeaders.bookings && paymentHeaders.archive,
       paidIsFinal: true,
+      verifiedWrites: true,
       paymentHeaders: paymentHeaders,
       bookings: bookings,
     });
@@ -265,17 +386,6 @@ function jsonResponse(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
     ContentService.MimeType.JSON,
   );
-}
-
-// Returns the 1-based sheet row number for an ID, or null. Works on the
-// values already read by the caller (one sheet read per request).
-function findRowById(values, cols, id) {
-  for (var i = 1; i < values.length; i++) {
-    if (String(values[i][cols.id]) === String(id)) {
-      return i + 1;
-    }
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------

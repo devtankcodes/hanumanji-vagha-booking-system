@@ -81,7 +81,7 @@ async function handleSave(event) {
     setBusy(false);
   }
   dialog.close();
-  onSaved();
+  onSaved(id);
   document.getElementById(`payment-${id}`)?.focus({ preventScroll: true });
   const label = status === 'paid' ? 'Paid' : 'Pending';
   showToast(`${name}’s payment marked ${label}.`);

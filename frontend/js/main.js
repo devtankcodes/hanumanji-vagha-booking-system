@@ -10,12 +10,13 @@ import {
   isPhoneAlreadyRegistered,
   removeCompletedBookings,
 } from './services/service.js';
+import { onSaveTiming } from './services/sheets-sync.js';
 import { initCalendar, refreshCalendar } from './ui/calendar.js';
 import { initEditModal, openEditModal } from './ui/edit-modal.js';
 import { initModal, openModal } from './ui/modal.js';
 import { confirmDialog, showToast } from './ui/notifications.js';
 import { initPaymentDialog, openPaymentDialog } from './ui/payment-dialog.js';
-import { render } from './ui/ui.js';
+import { appendWaiting, refreshPayment, render } from './ui/ui.js';
 import {
   capitalizeWords,
   cleanNameInput,
@@ -49,13 +50,28 @@ const nameError = document.getElementById('nameError');
 const phoneError = document.getElementById('phoneError');
 const emailError = document.getElementById('emailError');
 
+const listHandlers = {
+  onAssign: handleAssign,
+  onDelete: handleDelete,
+  onEdit: handleEdit,
+  onPayment: openPaymentDialog,
+  pendingRemovals,
+};
+
 function refreshLists() {
-  render({
-    onAssign: handleAssign,
-    onDelete: handleDelete,
-    onEdit: handleEdit,
-    onPayment: openPaymentDialog,
-    pendingRemovals,
+  render(listHandlers);
+}
+
+// An opt-in local timing check for the deployed site. No identities, tokens
+// or booking details are displayed or sent to an analytics service.
+if (new URLSearchParams(globalThis.location?.search).get('timing') === '1') {
+  const output = document.createElement('p');
+  output.setAttribute('role', 'status');
+  output.textContent = 'Save timing is on. The next verified save will appear here.';
+  document.getElementById('setupNotice').after(output);
+  onSaveTiming(({ duration, requests }) => {
+    const mode = requests === 1 ? '1 request' : '2 requests (recovery read)';
+    output.textContent = `Last verified save · ${(duration / 1000).toFixed(2)} s · ${mode}`;
   });
 }
 
@@ -143,10 +159,10 @@ async function handleSubmit(e) {
 
   setSaving(true);
   try {
-    await addBooking({ name, phone, countryCode, email, dayType, paymentStatus });
+    const saved = await addBooking({ name, phone, countryCode, email, dayType, paymentStatus });
     showToast(`${name} added to the waiting list.`, 'success');
     resetRegistrationForm();
-    refresh();
+    if (!appendWaiting(saved, listHandlers)) refreshLists();
   } catch (err) {
     addError.textContent = err.message;
     addError.hidden = false;
@@ -271,7 +287,11 @@ paymentField.addEventListener('change', updateAddPaymentNotice);
 
 initModal({ onSuccess: refresh });
 initEditModal({ onSuccess: refresh });
-initPaymentDialog({ onSuccess: refreshLists });
+initPaymentDialog({
+  onSuccess(id) {
+    if (!refreshPayment(id, openPaymentDialog)) refreshLists();
+  },
+});
 initCalendar();
 
 // The Google Sheet is the source of truth, so the app has to fetch it

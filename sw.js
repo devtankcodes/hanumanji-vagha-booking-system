@@ -5,7 +5,7 @@
  *
  * IMPORTANT: bump CACHE_VERSION on every deploy that changes the shell.
  */
-const CACHE_VERSION = 'v10';
+const CACHE_VERSION = 'v11';
 const CACHE_NAME = `vagha-shell-${CACHE_VERSION}`;
 
 const SHELL = [

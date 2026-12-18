@@ -36,10 +36,8 @@ function makeEmptyState(message) {
  */
 function getNextUpcomingId(confirmed) {
   const today = getTodayLocal();
-  const upcoming = confirmed
-    .filter((b) => b.date >= today)
-    .sort((a, b) => (a.date > b.date ? 1 : -1));
-  return upcoming.length ? upcoming[0].id : null;
+  // render() has already sorted the confirmed list by date.
+  return confirmed.find((b) => b.date >= today)?.id ?? null;
 }
 
 function buildPhoneRow(item) {
@@ -149,10 +147,48 @@ function makeButton(label, className, onClick, iconName) {
   return btn;
 }
 
+function waitingEntry(item, { onAssign, onDelete, onEdit, onPayment, pendingRemovals }) {
+  const li = document.createElement('li');
+  li.appendChild(
+    buildEntry(item, {
+      showDate: false,
+      onPayment,
+      removing: pendingRemovals.has(item.id),
+      highlight: false,
+      actions: [
+        makeButton('Edit', 'edit-btn', () => onEdit(item.id), 'edit'),
+        makeButton('Assign', 'assign-btn', () => onAssign(item.id), 'assign'),
+        makeButton('Delete', 'delete-btn', () => onDelete(item.id), 'delete'),
+      ],
+    }),
+  );
+  return li;
+}
+
+// A registration adds one waiting entry. Preserve the other rows, focus and calendar.
+export function appendWaiting(item, handlers) {
+  const list = document.getElementById('waitingList');
+  const counter = document.getElementById('waitingCount');
+  const count = getBookings().filter((b) => b.status === 'waiting').length;
+  if (item.status !== 'waiting' || Number(counter.textContent) !== count - 1) return false;
+  if (count === 1) list.replaceChildren();
+  list.appendChild(waitingEntry(item, handlers));
+  counter.textContent = count;
+  return true;
+}
+
+// Replace just the affected control so Paid keeps its read-only semantics.
+export function refreshPayment(id, onPayment) {
+  const previous = document.getElementById(`payment-${id}`);
+  const item = getBookings().find((b) => b.id === id);
+  if (!previous?.replaceWith || !item || !hasPaymentTracking()) return false;
+  previous.replaceWith(buildPaymentControl(item, onPayment));
+  return true;
+}
+
 /**
  * Renders both the Waiting List and Confirmed List into the DOM from
- * current storage state. Call after any mutation (add/edit/assign/delete)
- * to keep the UI in sync.
+ * current storage state after a load, edit, assignment or removal.
  *
  * @param {Object} handlers
  * @param {(id: number) => void} handlers.onAssign - Opens the assign/reassign modal.
@@ -161,7 +197,8 @@ function makeButton(label, className, onClick, iconName) {
  * @param {Set<number>} handlers.pendingRemovals - Bookings awaiting removal.
  * @param {(id: number) => void} handlers.onPayment - Opens the payment dialog.
  */
-export function render({ onAssign, onDelete, onEdit, onPayment, pendingRemovals = new Set() }) {
+export function render(handlers) {
+  const { onAssign, onDelete, onPayment, pendingRemovals } = handlers;
   const waitingContainer = document.getElementById('waitingList');
   const confirmedContainer = document.getElementById('confirmedList');
   const waitingCount = document.getElementById('waitingCount');
@@ -184,21 +221,7 @@ export function render({ onAssign, onDelete, onEdit, onPayment, pendingRemovals 
     waitingContainer.append(makeEmptyState('No one is waiting right now.'));
   }
   waiting.forEach((item) => {
-    const li = document.createElement('li');
-    li.appendChild(
-      buildEntry(item, {
-        showDate: false,
-        onPayment,
-        removing: pendingRemovals.has(item.id),
-        highlight: false,
-        actions: [
-          makeButton('Edit', 'edit-btn', () => onEdit(item.id), 'edit'),
-          makeButton('Assign', 'assign-btn', () => onAssign(item.id), 'assign'),
-          makeButton('Delete', 'delete-btn', () => onDelete(item.id), 'delete'),
-        ],
-      }),
-    );
-    waitingContainer.appendChild(li);
+    waitingContainer.appendChild(waitingEntry(item, handlers));
   });
 
   if (confirmed.length === 0) {
