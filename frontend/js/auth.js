@@ -2,6 +2,7 @@ import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.1.0/firebas
 import {
   getAuth,
   onAuthStateChanged,
+  onIdTokenChanged,
   signInWithEmailAndPassword,
   signOut,
 } from 'https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js';
@@ -24,50 +25,144 @@ export function login(email, password) {
   return signInWithEmailAndPassword(auth, email, password);
 }
 
-// Log out and go back to the login page
-export async function logout() {
-  await signOut(auth);
-  location.replace('login.html');
+// The sign-in time stays fixed when Firebase refreshes the ID token.
+// Only a new sign-in starts another 24 hours. Apps Script checks this independently.
+const SESSION_MS = 24 * 60 * 60 * 1000;
+let expiresAt = null;
+let timer;
+let leaving = false;
+
+function sessionDeadline(result) {
+  // SDKs can expose the same numeric claim as a number or decimal text.
+  const raw = result?.claims?.auth_time;
+  const seconds = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return 0;
+  const deadline = seconds * 1000 + SESSION_MS;
+  return Number.isSafeInteger(deadline) ? deadline : 0;
 }
 
-// Call on every protected page: redirects to login if not signed in
+async function leaveBookingPage(clearSession) {
+  if (leaving) return;
+  leaving = true;
+  clearTimeout(timer);
+  // Hide any records immediately, including while Firebase clears its local session.
+  document.documentElement.classList.add('auth-pending');
+  try {
+    if (clearSession) await signOut(auth);
+  } catch {
+    // The page must stay locked even if the browser fails to clear its storage.
+  } finally {
+    location.replace('login.html');
+  }
+}
+
+export function logout() {
+  return leaveBookingPage(true);
+}
+
+function checkDeadline() {
+  if (leaving) return false;
+  if (expiresAt !== null && Date.now() >= expiresAt) {
+    void logout();
+    return false;
+  }
+  return true;
+}
+
+function scheduleExpiry() {
+  clearTimeout(timer);
+  if (expiresAt === null || !checkDeadline()) return;
+  const remaining = expiresAt - Date.now();
+  timer = setTimeout(scheduleExpiry, Math.min(remaining, SESSION_MS));
+}
+
+// A suspended tab may run its timeout late. Recheck the same deadline on return.
+function checkOnReturn() {
+  if (!document.hidden) scheduleExpiry();
+}
+
+// Keep watching after startup so a sign-out also hides already-open booking pages.
 export function requireAuth(onReady) {
-  onAuthStateChanged(auth, (user) => {
+  let loadedUid;
+  let revision = 0;
+  window.addEventListener('pageshow', checkOnReturn);
+  window.addEventListener('focus', checkOnReturn);
+  document.addEventListener('visibilitychange', checkOnReturn);
+
+  const stop = onIdTokenChanged(auth, async (user) => {
+    const request = ++revision;
+    if (leaving) return;
     if (!user) {
-      location.replace('login.html');
-    } else if (onReady) {
-      onReady(user);
+      await leaveBookingPage(false);
+      return;
+    }
+    if (loadedUid && loadedUid !== user.uid) {
+      // Never leave one manager's records open under a different account.
+      document.documentElement.classList.add('auth-pending');
+      location.reload();
+      return;
+    }
+
+    let result;
+    try {
+      result = await user.getIdTokenResult();
+    } catch {
+      // A network failure must not reset the clock or sign out an active manager.
+      if (request === revision && !loadedUid) await leaveBookingPage(false);
+      return;
+    }
+    if (request !== revision || user !== auth.currentUser || leaving) return;
+    expiresAt = sessionDeadline(result);
+    scheduleExpiry();
+    if (!leaving && !loadedUid) {
+      loadedUid = user.uid;
+      onReady?.(user);
+    }
+  });
+
+  return () => {
+    revision++;
+    stop();
+    clearTimeout(timer);
+    window.removeEventListener('pageshow', checkOnReturn);
+    window.removeEventListener('focus', checkOnReturn);
+    document.removeEventListener('visibilitychange', checkOnReturn);
+  };
+}
+
+// On the login page, discard an expired saved session in place. Redirecting it
+// straight back to the booking page would cause a redirect loop.
+export function redirectIfLoggedIn(target = 'index.html') {
+  return onAuthStateChanged(auth, async (user) => {
+    if (!user) return;
+    try {
+      const result = await user.getIdTokenResult();
+      if (user !== auth.currentUser) return;
+      if (Date.now() >= sessionDeadline(result)) {
+        await signOut(auth);
+        return;
+      }
+      location.replace(target);
+    } catch {
+      // Keep the sign-in form available if the saved session cannot be checked.
     }
   });
 }
 
-// Call on the login page: sends logged-in users straight to the app
-export function redirectIfLoggedIn(target = 'index.html') {
-  onAuthStateChanged(auth, (user) => {
-    if (user) location.replace(target);
-  });
-}
-
-// Resolves with the signed-in user, or redirects to the login page and
-// never resolves. Lets index.html wait for login BEFORE loading any data.
+// The protected page stays hidden until the original sign-in time is checked.
 export function waitForUser() {
-  return new Promise((resolve) => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      unsubscribe();
-      if (user) {
-        resolve(user);
-      } else {
-        location.replace('login.html');
-      }
-    });
-  });
+  return new Promise((resolve) => requireAuth(resolve));
 }
 
-// Returns a fresh Firebase ID token for the signed-in user (the SDK
-// refreshes it automatically when it is close to expiring). The Apps
-// Script backend verifies this token to know WHO is calling.
 export async function getIdToken() {
   const user = auth.currentUser;
-  if (!user) throw new Error('Not signed in.');
-  return user.getIdToken();
+  if (!user || !checkDeadline()) throw new Error('Sign in again.');
+  const result = await user.getIdTokenResult();
+  // A token refresh can finish after the deadline or after a change of account.
+  if (leaving || user !== auth.currentUser) throw new Error('Sign in again.');
+  if (Date.now() >= sessionDeadline(result) || !checkDeadline()) {
+    await logout();
+    throw new Error('Session expired. Sign in again.');
+  }
+  return result.token;
 }

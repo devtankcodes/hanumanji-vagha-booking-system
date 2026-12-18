@@ -86,6 +86,9 @@ function doPost(e) {
     verifyUser(data.idToken);
     if (!data.id || !/^\d{1,20}$/.test(String(data.id))) throw new Error('Invalid booking ID.');
     return withBookingLock_(function () {
+      // Waiting for the sheet lock can cross the 24-hour deadline. Recheck
+      // before touching the sheet. The same verified token is normally cached.
+      verifyUser(data.idToken);
       var sheet = bookingSheet_();
       reconcileStaged_(data.id);
       var archived = getRecord_(archiveSheet_(), data.id);
@@ -282,6 +285,37 @@ function findRowById(values, cols, id) {
 // public (it is already in frontend/js/auth.js).
 var FIREBASE_API_KEY = 'AIzaSyBA2EmXaFdCwMXmQYCkgcNflr1ZJ2PW5O8';
 
+function tokenTimeSeconds_(value) {
+  var seconds = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new Error('Unauthorized.');
+  return seconds;
+}
+
+// The Firebase ID token's auth_time stays fixed across token renewals.
+// Call this only AFTER Google has verified this exact token, or on a hit
+// for its SHA-256 cache key. Decoding a JWT alone cannot authenticate it.
+function checkedSessionDeadline_(idToken) {
+  var claims;
+  try {
+    var parts = idToken.split('.');
+    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) throw new Error();
+    var payload = parts[1];
+    var padded = payload + '='.repeat((4 - (payload.length % 4)) % 4);
+    var bytes = Utilities.base64DecodeWebSafe(padded);
+    claims = JSON.parse(Utilities.newBlob(bytes).getDataAsString());
+  } catch (err) {
+    throw new Error('Unauthorized.');
+  }
+  var now = Date.now();
+  var signedIn = tokenTimeSeconds_(claims && claims.auth_time);
+  var tokenExpiry = tokenTimeSeconds_(claims && claims.exp);
+  if (signedIn * 1000 > now) throw new Error('Unauthorized.');
+  // Reject an expired ID token even if the email is still in the verification cache.
+  var deadline = Math.min(tokenExpiry, signedIn + 24 * 60 * 60) * 1000;
+  if (now >= deadline) throw new Error('Session expired. Sign in again.');
+  return deadline;
+}
+
 // Rejects the request unless it carries a valid Firebase ID token that
 // belongs to an allowed staff email. Google verifies the token (signature,
 // expiry, project); we then check the email against ALLOWED_EMAILS, a
@@ -289,7 +323,7 @@ var FIREBASE_API_KEY = 'AIzaSyBA2EmXaFdCwMXmQYCkgcNflr1ZJ2PW5O8';
 // Properties), so the list never has to live in the public repo.
 // Fails closed: no allowlist configured means nobody gets in.
 function verifyUser(idToken) {
-  if (!idToken) {
+  if (typeof idToken !== 'string' || !idToken) {
     throw new Error('Unauthorized.');
   }
 
@@ -307,7 +341,8 @@ function verifyUser(idToken) {
     Utilities.base64EncodeWebSafe(
       Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, idToken),
     );
-  var email = cache.get(cacheKey);
+  var cachedEmail = cache.get(cacheKey);
+  var email = cachedEmail;
 
   if (!email) {
     var response = UrlFetchApp.fetch(
@@ -327,11 +362,17 @@ function verifyUser(idToken) {
       throw new Error('Unauthorized.');
     }
     email = String(users[0].email).toLowerCase();
-    cache.put(cacheKey, email, 300);
   }
 
   if (allowed.indexOf(email) === -1) {
     throw new Error('Unauthorized.');
+  }
+  // Recheck both deadlines on EVERY request, including cache hits. Never
+  // use a timestamp sent separately by the browser or the token's issue time.
+  var deadline = checkedSessionDeadline_(idToken);
+  if (!cachedEmail) {
+    var ttl = Math.min(300, Math.floor((deadline - Date.now()) / 1000));
+    if (ttl > 0) cache.put(cacheKey, email, ttl);
   }
   return email;
 }
